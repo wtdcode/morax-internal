@@ -2061,6 +2061,7 @@ dependencies = [
  "schemars 1.2.2",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "toml 0.8.23",
  "tracing",
@@ -3441,6 +3442,7 @@ name = "knowdit-forge"
 version = "0.1.0"
 dependencies = [
  "color-eyre",
+ "globset",
  "tokio",
  "tracing",
 ]
@@ -3534,7 +3536,9 @@ checksum = "11d3d7f243d5c5a8b9bb5d6dd2b1602c0cb0b9db1621bafc7ed66e35ff9fe092"
 
 [[package]]
 name = "llmy"
-version = "1.6.1"
+version = "1.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a3bd988ed0fc22baa3a29e3481bedb7cc3fa57bec5303a012e6ecacbe3bf6dcd"
 dependencies = [
  "async-openai",
  "llmy-agent",
@@ -3551,7 +3555,9 @@ dependencies = [
 
 [[package]]
 name = "llmy-agent"
-version = "1.6.1"
+version = "1.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92820c9824c6e82ec8825aa67f2352afccb26200eeb5d469c91235c8977b03e5"
 dependencies = [
  "axum",
  "color-eyre",
@@ -3570,7 +3576,9 @@ dependencies = [
 
 [[package]]
 name = "llmy-agent-derive"
-version = "1.6.1"
+version = "1.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "386c979cbef1420f7c41029aace01d82e8c70a2519a8b61a38cd40870aaca487"
 dependencies = [
  "heck",
  "proc-macro-crate",
@@ -3581,7 +3589,9 @@ dependencies = [
 
 [[package]]
 name = "llmy-agent-tools"
-version = "1.6.1"
+version = "1.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d1eeb2513a081ac5b867408041fa130a260b383f1c23d8244131055958ab1892"
 dependencies = [
  "color-eyre",
  "const_format",
@@ -3604,7 +3614,9 @@ dependencies = [
 
 [[package]]
 name = "llmy-clap"
-version = "1.6.1"
+version = "1.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "911778d4fb5903934d73108efee06a1bdfae0c61e5adb49693f9f499748384f8"
 dependencies = [
  "clap",
  "color-eyre",
@@ -3618,7 +3630,9 @@ dependencies = [
 
 [[package]]
 name = "llmy-client"
-version = "1.6.1"
+version = "1.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "63947abf0b91f7bdfb746d7cf606eb64b31deba605f945b721b2541a44977599"
 dependencies = [
  "async-openai",
  "chrono",
@@ -3642,7 +3656,9 @@ dependencies = [
 
 [[package]]
 name = "llmy-codegraph"
-version = "1.6.1"
+version = "1.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "218119db9508431f9f75afc87dc76a1c891956e7ffadc8a62105445dc955bf34"
 dependencies = [
  "cc",
  "chrono",
@@ -3666,7 +3682,9 @@ dependencies = [
 
 [[package]]
 name = "llmy-harness"
-version = "1.6.1"
+version = "1.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "28d8c337a1b620ca1f0c4c56bd20bd404b857ad7b7cd6c7c8fb5cd2ffe84eee9"
 dependencies = [
  "async-openai",
  "color-eyre",
@@ -3681,7 +3699,9 @@ dependencies = [
 
 [[package]]
 name = "llmy-harness-app"
-version = "1.6.1"
+version = "1.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "672f5a6cde96db573af6a1b018a12c6b7f1197d88a3f5740c58674bfe17d9f4d"
 dependencies = [
  "chrono",
  "color-eyre",
@@ -3707,7 +3727,9 @@ dependencies = [
 
 [[package]]
 name = "llmy-tokenizer"
-version = "1.6.1"
+version = "1.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ad7ac9abba039050a9d92577b450ee42b41a4c33f5163886632a5b2b9b29e43"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -3719,7 +3741,9 @@ dependencies = [
 
 [[package]]
 name = "llmy-types"
-version = "1.6.1"
+version = "1.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9a686f662afcc43f273f4538fb1bc74da4193f00a2a1ebe4eef215de30f55f23"
 dependencies = [
  "async-openai",
  "color-eyre",
