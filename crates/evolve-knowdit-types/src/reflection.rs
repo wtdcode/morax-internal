@@ -14,7 +14,8 @@ pub enum StaticClass {
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct StaticVerdict {
     pub class: StaticClass,
-    /// Why the implementation establishes, contradicts or leaves open the supplied claim.
+    /// The violating condition derived from source, or why the implementation keeps the
+    /// obligation or the violation is ruled out.
     pub rationale: String,
     /// Source or engagement document location(s) supporting this decision.
     pub evidence: String,

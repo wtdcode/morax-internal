@@ -133,8 +133,12 @@ impl ReviewJob {
             scope_snapshot: &matrix.scope_snapshot,
             engagement: scope,
         })?;
+        // The review instructions are part of the input: a saved review written under different
+        // instructions is stale.
         let mut hash = Sha256::new();
         hash.update(source_digest);
+        hash.update(ReflectionPrompt::verdict(scope).as_bytes());
+        hash.update(ReflectionPrompt::severity().as_bytes());
         hash.update(prompt.as_bytes());
         // Matrix ids come from model submissions. Keep the filename independent of their syntax.
         let filename = format!("{:x}.json", Sha256::digest(serde_json::to_vec(cell)?));
