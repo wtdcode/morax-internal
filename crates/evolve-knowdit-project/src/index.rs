@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 
 use color_eyre::eyre::{Result, WrapErr};
 use evolve_knowdit_types::{
-    Dimension, FoundryLayout, ScopeContext, SourceAnchor, Subject, SubjectExclusion,
+    CallStep, Dimension, FoundryLayout, OutputExcerpt, ScopeContext, SourceAnchor, Subject,
+    SubjectExclusion,
 };
 use itertools::Itertools;
 use llmy::codegraph::model::{
@@ -1028,6 +1029,81 @@ impl CodeIndex {
         spans(graph.callables.values().collect())
     }
 
+    /// The source of every function a call sequence names, read from the project files, for a
+    /// harness prompt: the agent starts from the exact code instead of spending its first turns
+    /// on reads, and keeps the tools for bases, dependencies and what this leaves out. Each
+    /// function gets at most `entry_bytes` and the whole block `total_bytes`; `None` when the
+    /// sequence names nothing or `total_bytes` is 0.
+    pub async fn render_sequence_source(
+        &self,
+        sequence: &[CallStep],
+        total_bytes: usize,
+        entry_bytes: usize,
+    ) -> Option<String> {
+        if total_bytes == 0 {
+            return None;
+        }
+        let mut seen = BTreeSet::new();
+        let mut files: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut out = String::new();
+        let mut omitted = Vec::new();
+        for step in sequence {
+            let (contract, function) = (step.contract.trim(), step.function.trim());
+            if contract.is_empty()
+                || function.is_empty()
+                || !seen.insert((contract.to_string(), function.to_string()))
+            {
+                continue;
+            }
+            let spans = self.function_spans(contract, function);
+            let mut entry = if spans.is_empty() {
+                format!(
+                    "### `{contract}.{function}`: unresolved\nThe project defines no function of this name; check the name with `lookup_callable` before treating it as missing.\n"
+                )
+            } else if self.function_anchor(contract, function).is_some() {
+                format!("### `{contract}.{function}`\n")
+            } else {
+                format!(
+                    "### `{contract}.{function}`: not declared by `{contract}` or its project bases; the same-named project functions follow\n"
+                )
+            };
+            let mut remaining = entry_bytes;
+            for (file, span) in spans {
+                if remaining == 0 {
+                    entry.push_str("(further overloads omitted)\n");
+                    break;
+                }
+                if !files.contains_key(&file) {
+                    let text = tokio::fs::read_to_string(self.root.join(&file))
+                        .await
+                        .unwrap_or_default();
+                    files.insert(file.clone(), text.lines().map(str::to_string).collect());
+                }
+                let lines = files.get(&file).map(Vec::as_slice).unwrap_or_default();
+                let from = span.start_line.saturating_sub(1).min(lines.len());
+                let to = span.end_line.min(lines.len()).max(from);
+                let body = OutputExcerpt::head(&lines[from..to].join("\n"), remaining);
+                remaining = remaining.saturating_sub(body.len());
+                entry.push_str(&format!(
+                    "`{file}:{}-{}`\n```solidity\n{body}\n```\n",
+                    span.start_line, span.end_line
+                ));
+            }
+            if !out.is_empty() && out.len() + entry.len() > total_bytes {
+                omitted.push(format!("{contract}.{function}"));
+                continue;
+            }
+            out.push_str(&entry);
+        }
+        if !omitted.is_empty() {
+            out.push_str(&format!(
+                "(not shown for size, read with `read_callable_source`: {})\n",
+                omitted.join(", ")
+            ));
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
     /// Every call edge of `Contract.function` with how the graph resolved it, one line each;
     /// for inspecting why a call is or is not on a review list.
     pub fn calls_of(&self, contract: &str, function: &str) -> Vec<String> {
@@ -1484,6 +1560,38 @@ mod tests {
         assert_eq!(credit[0].0, "src/Accounting.sol");
         assert_eq!(index.function_spans("Vault", "deposit").len(), 2);
         assert!(index.function_spans("Pool", "missing").is_empty());
+    }
+
+    #[tokio::test]
+    async fn sequence_source_shows_each_named_function_once_and_marks_unresolved_ones() {
+        let (index, _root) = index("sequence-source").await;
+        let step = |contract: &str, function: &str| CallStep {
+            caller: "unprivileged caller".to_string(),
+            contract: contract.to_string(),
+            function: function.to_string(),
+            intention: String::new(),
+        };
+        let sequence = [
+            step("Pool", "deposit"),
+            step("Pool", "deposit"),
+            step("Pool", "_credit"),
+            step("Pool", "missing"),
+        ];
+        let rendered = index
+            .render_sequence_source(&sequence, 16_000, 4_000)
+            .await
+            .expect("source");
+        assert_eq!(rendered.matches("### `Pool.deposit`").count(), 1, "{rendered}");
+        assert!(rendered.contains("`src/Pool.sol:"), "{rendered}");
+        assert!(rendered.contains("_credit(to, amount);"), "{rendered}");
+        assert!(rendered.contains("_balances[to] += amount;"), "{rendered}");
+        assert!(rendered.contains("### `Pool.missing`: unresolved"), "{rendered}");
+        let tight = index
+            .render_sequence_source(&sequence, 120, 4_000)
+            .await
+            .expect("source");
+        assert!(tight.contains("not shown for size"), "{tight}");
+        assert!(index.render_sequence_source(&sequence, 0, 4_000).await.is_none());
     }
 
     #[tokio::test]

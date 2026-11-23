@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use clap::Args;
 use evolve_knowdit_project::CodeIndex;
+pub use evolve_knowdit_types::OutputExcerpt;
 use evolve_knowdit_types::{CallStep, SequenceCoverage};
 
 /// Forge runtime knobs, flattened into the CLI. The runtime itself (host binary, host binary
@@ -195,35 +196,6 @@ impl LcovReport {
             }
         }
         coverage
-    }
-}
-
-/// Bounded excerpts of forge output for tool results and records.
-pub struct OutputExcerpt;
-
-impl OutputExcerpt {
-    /// Last `n` bytes of `s` on a char boundary.
-    pub fn tail(s: &str, n: usize) -> String {
-        if s.len() <= n {
-            return s.to_string();
-        }
-        let mut start = s.len() - n;
-        while start < s.len() && !s.is_char_boundary(start) {
-            start += 1;
-        }
-        format!("…[{} bytes earlier]\n{}", start, &s[start..])
-    }
-
-    /// First `n` bytes of `s` on a char boundary.
-    pub fn head(s: &str, n: usize) -> String {
-        if s.len() <= n {
-            return s.to_string();
-        }
-        let mut end = n;
-        while end > 0 && !s.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!("{}…[{} bytes truncated]", &s[..end], s.len() - end)
     }
 }
 

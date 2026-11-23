@@ -1,4 +1,6 @@
-use evolve_knowdit_types::{Finding, VerdictClass, VerificationRecord};
+use evolve_knowdit_types::{
+    EvidenceKind, Finding, StaticClass, StaticReviews, VerdictClass, VerificationRecord,
+};
 
 /// Extracts findings from the records whose verdict is `ValidFinding`.
 pub struct FindingCollector;
@@ -35,6 +37,7 @@ impl FindingCollector {
                 })
                 .unwrap_or_default();
             out.push(Finding {
+                evidence_kind: EvidenceKind::Execution,
                 id: format!("F-{:03}", out.len() + 1),
                 task_key: record.task_key.clone(),
                 cells: record.task.cells.iter().map(|c| c.cell.clone()).collect(),
@@ -46,5 +49,32 @@ impl FindingCollector {
             });
         }
         out
+    }
+
+    pub fn from_static(reviews: &StaticReviews) -> Vec<Finding> {
+        let mut findings = Vec::new();
+        for review in reviews.values() {
+            let Some(assessment) = &review.assessment else {
+                continue;
+            };
+            if review.verdict.class != StaticClass::ValidFinding {
+                continue;
+            }
+            findings.push(Finding {
+                id: format!("F-{:03}", findings.len() + 1),
+                evidence_kind: EvidenceKind::StaticSource,
+                task_key: review.cell.key(),
+                cells: vec![review.cell.clone()],
+                draft: assessment.finding.clone(),
+                verdict_rationale: format!(
+                    "{}\n\nSeverity: {}",
+                    review.verdict.rationale, assessment.severity_reason
+                ),
+                harness_path: None,
+                evidence_tail: review.verdict.evidence.clone(),
+                updated_claim: None,
+            });
+        }
+        findings
     }
 }

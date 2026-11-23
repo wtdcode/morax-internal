@@ -19,6 +19,10 @@ pub enum CellStatus {
     Rejected,
     /// An obligation whose task was not written (its agent did not finish).
     Pending,
+    /// Source review found documented behavior or an applicable scope exclusion.
+    Reviewed,
+    /// Source evidence left an essential premise unresolved.
+    Inconclusive,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,6 +56,8 @@ pub struct RunSummary {
     pub demonstrated: usize,
     pub not_demonstrated: usize,
     pub aborted: usize,
+    #[serde(default)]
+    pub static_reviews: usize,
     pub valid_findings: usize,
     pub clusters: usize,
     pub llm_cost_usd: String,

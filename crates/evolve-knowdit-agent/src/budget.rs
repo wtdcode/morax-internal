@@ -56,6 +56,9 @@ pub struct RunRequest {
     pub debug_prefix: String,
     pub settings: Option<LLMSettings>,
     pub checkpoint: Option<ProgressCheckpoint>,
+    /// Put a cache breakpoint on the system prompt. Worth it when the system prompt is long and
+    /// the run takes many steps: every request then re-reads it from the provider's cache.
+    pub cache_system_prompt: bool,
 }
 
 impl RunBudget {
@@ -108,6 +111,7 @@ impl RunBudget {
             None,
             AgentConfig::default().sequential_toolcall(),
         );
+        agent.toggle_system_breakpoint(request.cache_system_prompt);
         let prefix = Some(request.debug_prefix.as_str());
         let label = request.label;
         let mut steps = 0usize;

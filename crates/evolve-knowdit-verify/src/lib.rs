@@ -18,8 +18,11 @@ pub mod harness;
 pub mod pipeline;
 pub mod poc;
 pub mod prompts;
+pub mod reflect;
 pub mod verdict;
 
 pub use forge::{ForgeArgs, ForgeTestSummary, OutputExcerpt};
-pub use harness::HarnessWorkspace;
+pub use harness::{HarnessWorkspace, SourceReadBudget};
 pub use pipeline::{Verifier, VerifyArgs, VerifyConfig};
+
+pub use reflect::StaticReflector;

@@ -22,10 +22,19 @@ impl ScopeLoader {
     pub fn load(&self) -> Result<ScopeContext> {
         let in_scope = self.load_list(self.scope_file.clone(), "scope.txt")?;
         let out_of_scope = self.load_list(self.out_of_scope_file.clone(), "out_of_scope.txt")?;
-        let readme_excerpt = self.read_first_existing(
+        // Where the contest documentation (scope, trust assumptions, Q&A) is not the repository's
+        // own README, a dataset supplies it as README-contest.md: it comes first, and the project
+        // README fills what is left of the budget.
+        let contest = self.read_first_existing(&["README-contest.md"], self.readme_chars);
+        let readme = self.read_first_existing(
             &["README.md", "README-sponsor.md", "readme.md", "README"],
-            self.readme_chars,
+            self.readme_chars.saturating_sub(contest.chars().count()),
         );
+        let readme_excerpt = [contest, readme]
+            .into_iter()
+            .filter(|text| !text.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
         let known_issues = self.read_first_existing(
             &[
                 "known-issues.md",

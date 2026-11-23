@@ -155,6 +155,16 @@ pub struct MatrixOutput {
     pub scenarios: BTreeMap<String, ScenarioSet>,
 }
 
+impl MatrixOutput {
+    pub fn obligations_only(matrix: CoverageMatrix) -> Self {
+        Self {
+            matrix,
+            tasks: TaskSet::default(),
+            scenarios: BTreeMap::new(),
+        }
+    }
+}
+
 impl MatrixStage {
     fn prompt_context(&self) -> MatrixPromptContext {
         MatrixPromptContext {
@@ -200,6 +210,7 @@ impl MatrixStage {
                 debug_prefix: format!("{}-{label}", self.config.debug_prefix),
                 settings: self.settings.clone(),
                 checkpoint: checkpoint.clone(),
+                cache_system_prompt: false,
             };
             match budget.run(self.llms.of(stage), request, accepted).await {
                 Ok(report) => {
@@ -578,11 +589,11 @@ impl MatrixStage {
         Ok(set)
     }
 
-    /// Stages 1–4: level drafts in parallel, one property merge, subject rows in parallel, the
-    /// assembled matrix, one task per obligation cell in parallel, then (`subtask` mode) the
-    /// scenarios of every task with open inputs in parallel. A failed draft, row, task or
-    /// scenario set is logged and left for a rerun; a failed property merge ends the run.
-    pub async fn run(self: Arc<Self>, dimensions: Vec<Dimension>) -> Result<MatrixOutput> {
+    /// Build the matrix through the row decisions and persist it before verification.
+    pub async fn build_matrix(
+        self: &Arc<Self>,
+        dimensions: Vec<Dimension>,
+    ) -> Result<CoverageMatrix> {
         let mut drafts = Vec::new();
         let gate = Arc::new(Semaphore::new(self.config.dimension_concurrency));
         let mut set = JoinSet::new();
@@ -635,7 +646,15 @@ impl MatrixStage {
             ));
         }
         rows.sort_by(|a, b| a.subject_id.cmp(&b.subject_id));
-        let matrix = Arc::new(self.assemble(&drafts, &properties, &rows).await?);
+        self.assemble(&drafts, &properties, &rows).await
+    }
+
+    /// Stages 1–4: level drafts in parallel, one property merge, subject rows in parallel, the
+    /// assembled matrix, one task per obligation cell in parallel, then (`subtask` mode) the
+    /// scenarios of every task with open inputs in parallel. A failed draft, row, task or
+    /// scenario set is logged and left for a rerun; a failed property merge ends the run.
+    pub async fn run(self: Arc<Self>, dimensions: Vec<Dimension>) -> Result<MatrixOutput> {
+        let matrix = Arc::new(self.build_matrix(dimensions).await?);
 
         let mut tasks = Vec::new();
         let gate = Arc::new(Semaphore::new(self.config.task_concurrency));

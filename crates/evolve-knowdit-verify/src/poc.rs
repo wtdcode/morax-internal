@@ -2,15 +2,16 @@ use std::sync::Arc;
 
 use color_eyre::eyre::Result;
 use evolve_knowdit_agent::{ProgressCheckpoint, RunBudget, RunEnd, RunReport, RunRequest};
-use evolve_knowdit_project::{PathFence, ProjectConventions, ProjectTools};
+use evolve_knowdit_project::{FixtureLimits, PathFence, ProjectConventions, ProjectTools};
 use llmy::client::client::LLM;
 use llmy::client::settings::LLMSettings;
 
 use crate::harness::{
-    AttemptHandle, ConcludeTool, HarnessAttempt, HarnessWorkspace, ListTestFilesTool, RunForgeTool,
-    UpdateClaimTool, WriteHarnessFileTool,
+    AttemptHandle, ConcludeTool, EditHarnessFileTool, HarnessAttempt, HarnessWorkspace,
+    ListTestFilesTool, RunForgeTool, SourceReadBudget, TaskScratch, UpdateClaimTool,
+    WriteHarnessFileTool,
 };
-use crate::prompts::{PocPrompt, TaskContext};
+use crate::prompts::{PocContext, PocPrompt, TaskContext};
 use knowdit_forge::ForgeRunner;
 
 /// Result of the PoC stage for one task. Persisted on its own so a verdict retry never
@@ -41,6 +42,14 @@ pub struct PocRunner {
     pub force_poc: bool,
     pub output_tail_bytes: usize,
     pub list_test_files_max_depth: usize,
+    /// Project inspection calls allowed before the first harness, then between forge runs
+    /// (0 = unbounded).
+    pub pre_draft_reads: usize,
+    pub post_forge_reads: usize,
+    /// Bytes of sequence source preloaded into the prompt, in all and per function.
+    pub sequence_source_bytes: usize,
+    pub sequence_entry_bytes: usize,
+    pub fixtures: FixtureLimits,
     pub debug_prefix: String,
     pub llm: LLM,
     pub settings: Option<LLMSettings>,
@@ -69,7 +78,47 @@ impl PocRunner {
         }
     }
 
+    /// Writes the previous attempt's harness into a retry's directory and registers it as the
+    /// current draft, so the fresh agent runs and repairs it instead of rebuilding it.
+    async fn seed_harness(
+        scratch: &TaskScratch,
+        previous: &HarnessAttempt,
+        attempt: &AttemptHandle,
+        budget: &SourceReadBudget,
+    ) {
+        let Some(filename) = &previous.harness_filename else {
+            return;
+        };
+        if previous.harness_source.trim().is_empty() {
+            return;
+        }
+        match tokio::fs::write(scratch.dir.join(filename), &previous.harness_source).await {
+            Ok(()) => {
+                attempt.record_harness(filename.clone(), previous.harness_source.clone());
+                budget.mark_draft_written();
+            }
+            Err(e) => tracing::warn!(
+                "cannot carry the previous harness into {}: {e}",
+                scratch.dir.display()
+            ),
+        }
+    }
+
     pub async fn run(&self, ctx: &TaskContext) -> Result<PocOutcome> {
+        let context = PocContext {
+            sequence_source: self
+                .tools
+                .index
+                .render_sequence_source(
+                    &ctx.task.sequence,
+                    self.sequence_source_bytes,
+                    self.sequence_entry_bytes,
+                )
+                .await,
+            fixtures: self.conventions.render_fixtures(&ctx.task, &self.fixtures).await,
+            pre_draft_reads: self.pre_draft_reads,
+            post_forge_reads: self.post_forge_reads,
+        };
         let mut reports = Vec::new();
         let mut previous: Option<HarnessAttempt> = None;
         let mut last_dir = String::new();
@@ -81,6 +130,10 @@ impl PocRunner {
             let harness_dir = scratch.dir.display().to_string();
             last_dir = harness_dir.clone();
             let attempt = AttemptHandle::default();
+            let budget = SourceReadBudget::new(self.pre_draft_reads, self.post_forge_reads);
+            if let Some(prev) = &previous {
+                Self::seed_harness(&scratch, prev, &attempt, &budget).await;
+            }
             // A claim an earlier attempt updated stays updated: the retry pursues it.
             let carried = previous.as_ref().and_then(|p| p.updated_claim.clone());
             attempt
@@ -89,18 +142,26 @@ impl PocRunner {
                 .unwrap_or_else(|p| p.into_inner())
                 .updated_claim = carried.clone();
             // The attempt reads its own harness directory; every other reproduction's stays
-            // behind the fence.
-            let mut tools = ProjectTools {
-                index: self.tools.index.clone(),
-                fence: PathFence {
-                    hidden: self.tools.fence.hidden.clone(),
-                    own: Some(scratch.dir.clone()),
-                },
-                module_source: self.tools.module_source,
-                read_file: self.tools.read_file,
-            }
-            .tool_box();
+            // behind the fence. Every inspection call draws on the attempt's read budget.
+            let mut tools = budget.wrap(
+                &ProjectTools {
+                    index: self.tools.index.clone(),
+                    fence: PathFence {
+                        hidden: self.tools.fence.hidden.clone(),
+                        own: Some(scratch.dir.clone()),
+                    },
+                    module_source: self.tools.module_source,
+                    read_file: self.tools.read_file,
+                }
+                .tool_box(),
+            )?;
             tools.add_tool(WriteHarnessFileTool {
+                attempt: attempt.clone(),
+                dir: scratch.dir.clone(),
+                filename: ctx.filename.clone(),
+                budget: budget.clone(),
+            });
+            tools.add_tool(EditHarnessFileTool {
                 attempt: attempt.clone(),
                 dir: scratch.dir.clone(),
                 filename: ctx.filename.clone(),
@@ -108,7 +169,7 @@ impl PocRunner {
             tools.add_tool(RunForgeTool {
                 attempt: attempt.clone(),
                 runner: scratch.runner.clone(),
-                match_path_glob: scratch.match_path_glob.clone(),
+                budget: budget.clone(),
                 output_tail_bytes: self.output_tail_bytes,
                 verbosity_flag: self.verbosity_flag.clone(),
                 violation_marker: self.violation_marker.clone(),
@@ -142,6 +203,7 @@ impl PocRunner {
                 system_prompt: PocPrompt::system(
                     ctx,
                     &self.conventions,
+                    &context,
                     &harness_dir,
                     &self.violation_marker,
                 ),
@@ -159,8 +221,14 @@ impl PocRunner {
                         &PocPrompt::skeleton(ctx, &self.conventions, &self.violation_marker),
                     ),
                 }),
+                // The system prompt carries the task, the sequence source and the fixtures and
+                // stays fixed for the whole attempt.
+                cache_system_prompt: true,
             };
-            let report = self.budget.run(&self.llm, request, &attempt.done).await?;
+            let report = self.budget.run(&self.llm, request, &attempt.done).await;
+            // Nothing runs forge in this directory again: a retry gets its own.
+            scratch.release().await;
+            let report = report?;
             let mut snapshot = attempt
                 .state
                 .lock()

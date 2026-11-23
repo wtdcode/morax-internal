@@ -15,19 +15,25 @@
 //! [`store::JsonStore`] and a later run can resume from what already exists on disk.
 
 pub mod dimension;
+pub mod excerpt;
 pub mod matrix;
 pub mod project;
+pub mod reflection;
 pub mod report;
 pub mod store;
 pub mod task;
 pub mod verify;
 
 pub use dimension::Dimension;
+pub use excerpt::OutputExcerpt;
 pub use matrix::{
     CellRef, CoverageMatrix, Exclusion, MatrixDraft, Obligation, Property, PropertySet,
     RowExclusion, RowObligation, SourceAnchor, Subject, SubjectExclusion, SubjectRow,
 };
 pub use project::{FoundryLayout, ProjectManifest, ScopeContext};
+pub use reflection::{
+    StaticAssessment, StaticClass, StaticReflection, StaticReviews, StaticVerdict,
+};
 pub use report::{CellStatus, CoverageCell, CoverageSummary, RunSummary};
 pub use store::{JsonStore, RunLayout};
 pub use task::{
@@ -35,6 +41,7 @@ pub use task::{
     ScenarioSet, TaskCell, TaskMode, TaskSet, VerificationTask,
 };
 pub use verify::{
-    Finding, FindingCluster, FindingDraft, ForgeRunDigest, ForgeRunKind, SequenceCoverage,
-    Severity, TaskOutcome, UpdatedClaim, Verdict, VerdictClass, VerificationRecord,
+    EvidenceKind, Finding, FindingCluster, FindingDraft, ForgeRunDigest, ForgeRunKind,
+    SequenceCoverage, Severity, TaskOutcome, UpdatedClaim, Verdict, VerdictClass,
+    VerificationRecord,
 };

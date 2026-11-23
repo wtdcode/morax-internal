@@ -109,6 +109,7 @@ impl FindingMerger {
                 debug_prefix: format!("{}-merge", self.debug_prefix),
                 settings: self.settings.clone(),
                 checkpoint: None,
+                cache_system_prompt: false,
             };
             let report = self.budget.run(&self.llm, request, &tool.accepted).await?;
             let submitted = tool.value.lock().unwrap_or_else(|p| p.into_inner()).take();

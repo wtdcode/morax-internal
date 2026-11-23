@@ -25,6 +25,7 @@ pub struct RunLayout {
     /// The reproductions derived from the tasks, as verified.
     pub units_file: PathBuf,
     pub verify_dir: PathBuf,
+    pub reflections_dir: PathBuf,
     pub poc_dir: PathBuf,
     /// Aborted records a resumed run ran again, kept as `<unit>-<finished at>.json`.
     pub aborted_dir: PathBuf,
@@ -48,6 +49,7 @@ impl RunLayout {
             tasks_dir: matrix_dir.join("tasks"),
             units_dir: matrix_dir.join("units"),
             units_file: matrix_dir.join("units.json"),
+            reflections_dir: verify_dir.join("reflections"),
             poc_dir: verify_dir.join("poc"),
             aborted_dir: verify_dir.join("aborted"),
             verify_dir,
@@ -70,6 +72,14 @@ impl JsonStore {
             layout: RunLayout::new(&root),
             root,
         }
+    }
+
+    pub fn for_report_mode(root: PathBuf, static_reasoning: bool) -> Self {
+        let mut store = Self::new(root);
+        if static_reasoning {
+            store.layout.report_dir = store.layout.report_dir.join("static");
+        }
+        store
     }
 
     pub async fn write<T: Serialize>(&self, path: &Path, value: &T) -> Result<()> {

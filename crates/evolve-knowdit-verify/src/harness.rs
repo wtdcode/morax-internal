@@ -1,10 +1,13 @@
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use color_eyre::eyre::{Result, WrapErr};
+use color_eyre::eyre::{Result, WrapErr, eyre};
 use evolve_knowdit_types::{ForgeRunDigest, ForgeRunKind, FoundryLayout, UpdatedClaim};
 use llmy::agent::LLMYError;
+use llmy::agent::tool::{ToolBox, ToolDyn, ToolEntry};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -36,18 +39,20 @@ impl HarnessWorkspace {
     }
 
     /// A fresh scratch directory under the harness root (`<task key>_a<attempt>` for a PoC
-    /// attempt) plus the forge runner scoped to it.
+    /// attempt) plus the forge runner scoped to it. The runner compiles into the directory's own
+    /// artifact and cache paths and skips every sibling directory, so concurrent attempts never
+    /// share a build or compile each other's tests. Characters outside `[A-Za-z0-9_-]` become
+    /// `_`, the alphabet forge's skip globs can match literally.
     pub async fn scratch(&self, name: &str, runner: &ForgeRunner) -> Result<TaskScratch> {
+        let name = name.replace(
+            |c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+            "_",
+        );
         let dir = self.root.join(name);
         tokio::fs::create_dir_all(&dir).await?;
         let dir = dir.canonicalize().unwrap_or(dir);
-        let rel = dir
-            .strip_prefix(runner.work_dir())
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|_| dir.to_string_lossy().to_string());
         Ok(TaskScratch {
-            match_path_glob: format!("{}/*", rel.trim_end_matches('/')),
-            runner: runner.clone().with_test_dir(dir.clone()),
+            runner: runner.clone().with_harness_dir(dir.clone())?,
             dir,
         })
     }
@@ -56,8 +61,144 @@ impl HarnessWorkspace {
 #[derive(Debug, Clone)]
 pub struct TaskScratch {
     pub dir: PathBuf,
-    pub match_path_glob: String,
     pub runner: ForgeRunner,
+}
+
+impl TaskScratch {
+    /// Drops the attempt's compiled artifacts once nothing will run forge in it again; a
+    /// failure only costs disk space, so it is logged, not raised.
+    pub async fn release(&self) {
+        if let Err(e) = self.runner.remove_build_state().await {
+            tracing::warn!("cannot remove the build state of {}: {e:#}", self.dir.display());
+        }
+    }
+}
+
+/// How many project inspection calls a PoC attempt may make before it must produce or run its
+/// harness: `pre_draft` before the first harness file exists, then `post_forge` between two
+/// forge runs. Reading is what an agent falls back to when it is unsure, and an attempt that
+/// keeps reading instead of compiling spends its steps without learning what the compiler and
+/// the traces would tell it. A limit of 0 leaves that phase unbounded.
+#[derive(Debug, Clone, Default)]
+pub struct SourceReadBudget {
+    pub pre_draft: usize,
+    pub post_forge: usize,
+    state: Arc<Mutex<SourceReadState>>,
+}
+
+#[derive(Debug, Default)]
+struct SourceReadState {
+    reads: usize,
+    draft_written: bool,
+}
+
+impl SourceReadBudget {
+    pub fn new(pre_draft: usize, post_forge: usize) -> Self {
+        Self {
+            pre_draft,
+            post_forge,
+            state: Default::default(),
+        }
+    }
+
+    /// Counts one inspection call; `Some` with the notice the agent sees, instead of the
+    /// result, once the current phase's allowance is spent.
+    fn reserve(&self) -> Option<String> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let (limit, notice) = if state.draft_written {
+            (
+                self.post_forge,
+                format!(
+                    "INSPECTION BUDGET REACHED ({} calls since the last forge run). Use the current harness and the forge output you have: make the smallest grounded change with `edit_harness_file` and call `run_forge` again. The budget resets after that run.",
+                    self.post_forge
+                ),
+            )
+        } else {
+            (
+                self.pre_draft,
+                format!(
+                    "INSPECTION BUDGET REACHED ({} calls before the first harness). Write a complete minimal harness now with `write_harness_file` from what you have read, then call `run_forge`; the compiler and the traces settle the rest. Reading resumes after the harness is written.",
+                    self.pre_draft
+                ),
+            )
+        };
+        if limit > 0 && state.reads >= limit {
+            return Some(notice);
+        }
+        state.reads += 1;
+        None
+    }
+
+    pub fn mark_draft_written(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.draft_written = true;
+        state.reads = 0;
+    }
+
+    pub fn mark_forge_result(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.draft_written {
+            state.reads = 0;
+        }
+    }
+
+    /// `tools` with every call routed through this budget.
+    pub fn wrap(&self, tools: &ToolBox) -> Result<ToolBox> {
+        let mut out = ToolBox::new();
+        for (_, entry) in tools.entries() {
+            out.add_dyn_tool(Box::new(BudgetedTool {
+                inner: entry.clone(),
+                budget: self.clone(),
+            }))
+            .map_err(|e| eyre!("cannot budget a project tool: {e}"))?;
+        }
+        Ok(out)
+    }
+}
+
+/// A project inspection tool behind a [`SourceReadBudget`]: same name, description and schema,
+/// so the agent sees no difference until the budget refuses a call.
+#[derive(Debug, Clone)]
+struct BudgetedTool {
+    inner: ToolEntry,
+    budget: SourceReadBudget,
+}
+
+impl ToolDyn for BudgetedTool {
+    fn name(&self) -> String {
+        self.inner.tool().name()
+    }
+
+    fn description(&self) -> Option<String> {
+        self.inner.tool().description()
+    }
+
+    fn schema(&self) -> schemars::Schema {
+        self.inner.tool().schema()
+    }
+
+    fn strict(&self) -> bool {
+        self.inner.tool().strict()
+    }
+
+    fn validate(
+        &self,
+        arguments: serde_json::Value,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + '_>> {
+        self.inner.tool().validate(arguments)
+    }
+
+    fn run(
+        &self,
+        arguments: serde_json::Value,
+    ) -> Pin<Box<dyn Future<Output = Result<String, LLMYError>> + Send + '_>> {
+        Box::pin(async move {
+            if let Some(notice) = self.budget.reserve() {
+                return Ok(notice);
+            }
+            self.inner.tool().run(arguments).await
+        })
+    }
 }
 
 /// State one PoC attempt accumulates through its tools.
@@ -145,6 +286,7 @@ pub struct WriteHarnessFileTool {
     pub dir: PathBuf,
     /// The only file this attempt may write.
     pub filename: String,
+    pub budget: SourceReadBudget,
 }
 
 impl WriteHarnessFileTool {
@@ -164,7 +306,71 @@ impl WriteHarnessFileTool {
         }
         let bytes = args.content.len();
         self.attempt.record_harness(args.filename, args.content);
+        self.budget.mark_draft_written();
         Ok(format!("ok: wrote {bytes} bytes to {}", path.display()))
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+pub struct EditHarnessFileArgs {
+    /// The task's harness file name, as the system prompt gives it.
+    pub filename: String,
+    /// Exact text to replace; it must occur exactly once in the current file, so include
+    /// enough surrounding lines to make it unique.
+    pub old_text: String,
+    /// Replacement text; empty removes the span.
+    pub new_text: String,
+}
+
+#[derive(Debug, Clone)]
+#[llmy::agent::tool(
+    arguments = EditHarnessFileArgs,
+    invoke = invoke,
+    name = "edit_harness_file",
+    description = "Replace one exact, unique span of this task's harness file, for a local fix after a compile error or a trace (an import, a constructor argument, one call, the assertion) without rewriting the whole file. `old_text` must occur exactly once; an ambiguous or missing span is refused and the file is left unchanged. Run forge after the edit.",
+)]
+pub struct EditHarnessFileTool {
+    pub attempt: AttemptHandle,
+    pub dir: PathBuf,
+    /// The only file this attempt may edit.
+    pub filename: String,
+}
+
+impl EditHarnessFileTool {
+    async fn invoke(&self, args: EditHarnessFileArgs) -> Result<String, LLMYError> {
+        if args.filename != self.filename {
+            return Ok(format!("error: this task edits only `{}`", self.filename));
+        }
+        if args.old_text.is_empty() {
+            return Ok("error: old_text is empty".to_string());
+        }
+        let path = self.dir.join(&self.filename);
+        let current = match tokio::fs::read_to_string(&path).await {
+            Ok(text) => text,
+            Err(e) => {
+                return Ok(format!(
+                    "error: cannot read {}: {e}; write the file with `write_harness_file` first",
+                    path.display()
+                ));
+            }
+        };
+        match current.matches(args.old_text.as_str()).count() {
+            0 => {
+                return Ok("error: old_text does not occur in the current file; copy it exactly from the file as last written".to_string());
+            }
+            1 => {}
+            n => {
+                return Ok(format!(
+                    "error: old_text occurs {n} times; include more surrounding lines so it occurs once"
+                ));
+            }
+        }
+        let updated = current.replacen(args.old_text.as_str(), &args.new_text, 1);
+        if let Err(e) = tokio::fs::write(&path, &updated).await {
+            return Ok(format!("error: failed to write {}: {e}", path.display()));
+        }
+        self.attempt.record_harness(self.filename.clone(), updated);
+        Ok(format!("ok: replaced 1 span in {}", path.display()))
     }
 }
 
@@ -186,8 +392,9 @@ pub struct RunForgeArgs {
 )]
 pub struct RunForgeTool {
     pub attempt: AttemptHandle,
+    /// Scoped to the attempt's directory: only its test is compiled and discovered.
     pub runner: ForgeRunner,
-    pub match_path_glob: String,
+    pub budget: SourceReadBudget,
     pub output_tail_bytes: usize,
     /// `-v` repeated, as `forge test` expects it.
     pub verbosity_flag: String,
@@ -202,8 +409,6 @@ impl RunForgeTool {
             self.verbosity_flag.clone(),
             "--match-contract".to_string(),
             args.match_contract.clone(),
-            "--match-path".to_string(),
-            self.match_path_glob.clone(),
         ];
         if let Some(test) = &args.match_test {
             argv.push("--match-test".to_string());
@@ -226,16 +431,19 @@ impl RunForgeTool {
         };
         let rendered = summary.render();
         self.attempt.record_run(digest, rendered.clone());
+        self.budget.mark_forge_result();
         let mut sections = Vec::new();
         if summary.violated {
             sections.push("[VIOLATION REACHED] the test_ function reverted with the violation marker; the run ends after this turn.".to_string());
         } else if out.timed_out {
             sections.push("[TIMEOUT] forge was killed at the time limit before it finished; the harness compiles or runs for too long (fuzzing, unbounded loops, a via_ir compile that pulls in many files). Narrow what the test imports and does.".to_string());
+        } else if out.exit_code == -3 {
+            sections.push("[OUTPUT CAP] forge printed more output than the run keeps and was killed. Shrink loop iteration counts and per-iteration console.log calls in the harness, then run again.".to_string());
         } else if out.exit_code == -2 {
             sections.push("[FORGE KILLED] forge died from a signal before finishing, most likely the memory cap on a compile or a run that allocates without bound. Reduce what the harness compiles (fewer imports) or allocates (smaller loops and arrays).".to_string());
         } else if summary.compile_failed {
             sections.push(
-                "[COMPILE FAILED] fix the errors below and write the file again.".to_string(),
+                "[COMPILE FAILED] fix the errors below with `edit_harness_file` (or rewrite the file when the fix is not local).".to_string(),
             );
         } else if summary.setup_failed {
             sections.push("[SETUP FAILED] setUp() reverted; the sequence never ran.".to_string());
@@ -450,6 +658,104 @@ mod tests {
         let answer = tool.invoke(ConcludeArgs { reason }).await.expect("invoke");
         assert!(answer.starts_with("recorded"), "{answer}");
         assert!(attempt.done.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn the_read_budget_resets_on_the_first_draft_and_after_every_forge_run() {
+        let budget = SourceReadBudget::new(2, 1);
+        assert!(budget.reserve().is_none());
+        assert!(budget.reserve().is_none());
+        let refused = budget.reserve().expect("pre-draft budget spent");
+        assert!(refused.contains("before the first harness"), "{refused}");
+        budget.mark_forge_result();
+        assert!(budget.reserve().is_some(), "a forge run without a draft resets nothing");
+        budget.mark_draft_written();
+        assert!(budget.reserve().is_none());
+        let refused = budget.reserve().expect("post-forge budget spent");
+        assert!(refused.contains("since the last forge run"), "{refused}");
+        budget.mark_forge_result();
+        assert!(budget.reserve().is_none());
+        let unbounded = SourceReadBudget::new(0, 0);
+        assert!((0..100).all(|_| unbounded.reserve().is_none()));
+    }
+
+    #[tokio::test]
+    async fn wrapped_tools_keep_their_schema_and_answer_with_the_notice_past_the_budget() {
+        let root = std::env::temp_dir().join(format!("evolve-budget-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("test")).expect("mkdir");
+        std::fs::write(root.join("test/Base.t.sol"), "contract Base {}").expect("write");
+        let mut tools = ToolBox::new();
+        tools.add_tool(ListTestFilesTool {
+            repo_root: root.clone(),
+            max_depth: 2,
+        });
+        let budget = SourceReadBudget::new(1, 1);
+        let wrapped = budget.wrap(&tools).expect("wrap");
+        let schema = |b: &ToolBox| {
+            b.entries()
+                .map(|(_, e)| e.tool().schema().to_value())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(schema(&wrapped), schema(&tools));
+        let call = || wrapped.invoke("list_test_files".to_string(), "{}".to_string());
+        let first = call().await.expect("tool").expect("runs");
+        assert!(first.contains("test/Base.t.sol"), "{first}");
+        let second = call().await.expect("tool").expect("runs");
+        assert!(second.starts_with("INSPECTION BUDGET REACHED"), "{second}");
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn an_edit_replaces_one_unique_span_and_updates_the_recorded_source() {
+        let dir = std::env::temp_dir().join(format!("evolve-edit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let attempt = AttemptHandle::default();
+        let budget = SourceReadBudget::new(1, 1);
+        let filename = "Test_A.t.sol".to_string();
+        let write = WriteHarnessFileTool {
+            attempt: attempt.clone(),
+            dir: dir.clone(),
+            filename: filename.clone(),
+            budget: budget.clone(),
+        };
+        let edit = EditHarnessFileTool {
+            attempt: attempt.clone(),
+            dir: dir.clone(),
+            filename: filename.clone(),
+        };
+        let args = |old: &str, new: &str| EditHarnessFileArgs {
+            filename: filename.clone(),
+            old_text: old.to_string(),
+            new_text: new.to_string(),
+        };
+        let missing = edit.invoke(args("a", "b")).await.expect("invoke");
+        assert!(missing.contains("write_harness_file"), "{missing}");
+        assert!(budget.reserve().is_none());
+        write
+            .invoke(WriteHarnessFileArgs {
+                filename: filename.clone(),
+                content: "alpha beta gamma beta".to_string(),
+            })
+            .await
+            .expect("invoke");
+        assert!(budget.reserve().is_none(), "writing the draft resets the budget");
+        let ambiguous = edit.invoke(args("beta", "delta")).await.expect("invoke");
+        assert!(ambiguous.contains("occurs 2 times"), "{ambiguous}");
+        let other = edit
+            .invoke(EditHarnessFileArgs {
+                filename: "Other.t.sol".to_string(),
+                ..args("alpha", "x")
+            })
+            .await
+            .expect("invoke");
+        assert!(other.contains("edits only"), "{other}");
+        let ok = edit.invoke(args("alpha beta", "alpha delta")).await.expect("invoke");
+        assert!(ok.starts_with("ok:"), "{ok}");
+        let expected = "alpha delta gamma beta";
+        assert_eq!(std::fs::read_to_string(dir.join(&filename)).expect("read"), expected);
+        let state = attempt.state.lock().expect("lock").clone();
+        assert_eq!(state.harness_source, expected);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     #[tokio::test]

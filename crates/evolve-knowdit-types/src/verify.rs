@@ -217,9 +217,19 @@ pub struct VerificationRecord {
     pub finished_at: chrono::DateTime<chrono::Utc>,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceKind {
+    #[default]
+    Execution,
+    StaticSource,
+}
+
 /// A finding: a valid verdict attached to the task and cells that produced it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Finding {
+    #[serde(default)]
+    pub evidence_kind: EvidenceKind,
     pub id: String,
     pub task_key: String,
     pub cells: Vec<CellRef>,

@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use evolve_knowdit_types::{
-    CellRef, CellStatus, CoverageCell, CoverageMatrix, CoverageSummary, Finding, TaskOutcome,
-    TaskSet, VerdictClass, VerificationRecord, VerificationTask,
+    CellRef, CellStatus, CoverageCell, CoverageMatrix, CoverageSummary, Finding, StaticClass,
+    StaticReviews, TaskOutcome, TaskSet, VerdictClass, VerificationRecord, VerificationTask,
 };
 
 /// Computes the status of every cell from the matrix, the tasks, the units and the records.
@@ -15,6 +15,7 @@ impl CoverageBuilder {
         units: &[VerificationTask],
         records: &[VerificationRecord],
         findings: &[Finding],
+        reviews: Option<&StaticReviews>,
     ) -> CoverageSummary {
         let obligations = matrix.obligation_statements();
         let mut cells = Vec::new();
@@ -32,6 +33,21 @@ impl CoverageBuilder {
                     .any(|t| t.cells.iter().any(|c| c.cell == cell));
                 let (status, task_keys, finding_ids) = if !obligations.contains_key(&cell) {
                     (CellStatus::Excluded, vec![], vec![])
+                } else if let Some(reviews) = reviews {
+                    let status = match reviews.get(&cell).map(|review| review.verdict.class) {
+                        None => CellStatus::Pending,
+                        Some(StaticClass::IncompleteSpecification) => CellStatus::Inconclusive,
+                        Some(StaticClass::ExpectedViolation | StaticClass::OutOfScope) => {
+                            CellStatus::Reviewed
+                        }
+                        Some(StaticClass::ValidFinding) => CellStatus::Violated,
+                    };
+                    let ids = findings
+                        .iter()
+                        .filter(|f| f.cells.contains(&cell))
+                        .map(|f| f.id.clone())
+                        .collect();
+                    (status, vec![], ids)
                 } else if !has_task {
                     (CellStatus::Pending, vec![], vec![])
                 } else {

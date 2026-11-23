@@ -9,7 +9,7 @@ use llmy::clap::OpenAISetup;
 #[derive(Parser, Debug)]
 #[command(
     name = "evolve-knowdit",
-    about = "Model-driven smart contract auditing with dynamically verified obligations"
+    about = "Model-driven smart contract auditing with dynamic or static obligation verification"
 )]
 pub struct ProgramCommand {
     #[command(subcommand)]
@@ -18,7 +18,7 @@ pub struct ProgramCommand {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// Build the coverage matrix, verify every task dynamically and render the report.
+    /// Build the coverage matrix, verify obligations and render the report.
     Run(Box<RunArgs>),
     /// Resolve the project and print its overview and per-dimension inventories (no LLM).
     Inspect(InspectArgs),
@@ -88,6 +88,9 @@ pub struct RunArgs {
         default_value = "module,operation_flow,asset_lifecycle"
     )]
     pub dimensions: Vec<String>,
+    /// Review matrix obligations directly from source. Results are written under report/static.
+    #[arg(long, conflicts_with_all = ["force_poc", "skip_verdict", "task_filter"])]
+    pub static_reasoning: bool,
     /// Stop after this stage.
     #[arg(long, value_enum, default_value_t = Until::Report)]
     pub until: Until,
@@ -142,6 +145,9 @@ pub struct InspectArgs {
 
 #[derive(Args, Debug)]
 pub struct ReportArgs {
+    /// Render the saved source-only obligation reviews into report/static.
+    #[arg(long)]
+    pub static_reasoning: bool,
     #[arg(long, short = 'o')]
     pub out: PathBuf,
     #[arg(long, default_value_t = false)]

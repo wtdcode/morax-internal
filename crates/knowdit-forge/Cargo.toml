@@ -9,3 +9,4 @@ description = "forge invocation runtime (host binary, memory-capped cgroup v2 ch
 color-eyre.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+globset.workspace = true

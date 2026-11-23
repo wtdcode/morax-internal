@@ -20,11 +20,12 @@ pub enum Stage {
     Unit,
     Poc,
     Verdict,
+    Reflect,
     Merge,
 }
 
 impl Stage {
-    pub const ALL: [Stage; 9] = [
+    pub const ALL: [Stage; 10] = [
         Stage::Draft,
         Stage::Properties,
         Stage::Row,
@@ -33,6 +34,7 @@ impl Stage {
         Stage::Unit,
         Stage::Poc,
         Stage::Verdict,
+        Stage::Reflect,
         Stage::Merge,
     ];
 
@@ -51,6 +53,7 @@ impl Stage {
             Stage::Task => "task",
             Stage::Unit => "unit",
             Stage::Poc => "poc",
+            Stage::Reflect => "reflect",
             Stage::Verdict => "verdict",
             Stage::Merge => "merge",
         }

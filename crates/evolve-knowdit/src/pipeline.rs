@@ -13,10 +13,10 @@ use evolve_knowdit_report::{
     CoverageBuilder, FindingCollector, FindingMerger, MergeArgs, ReportRenderer,
 };
 use evolve_knowdit_types::{
-    CoverageMatrix, Dimension, FindingCluster, JsonStore, ProjectManifest, SourceAnchor, TaskSet,
-    VerificationRecord, VerificationTask,
+    CoverageMatrix, Dimension, FindingCluster, JsonStore, ProjectManifest, SourceAnchor,
+    StaticReviews, TaskSet, VerificationRecord, VerificationTask,
 };
-use evolve_knowdit_verify::{HarnessWorkspace, Verifier};
+use evolve_knowdit_verify::{HarnessWorkspace, StaticReflector, Verifier};
 use knowdit_forge::{ForgeBackend, ForgeBackendKind};
 use llmy::clap::{LLMYConfig, OpenAISetup};
 use llmy::client::client::LLM;
@@ -31,7 +31,11 @@ pub struct ProjectSetup {
 }
 
 impl ProjectSetup {
-    pub async fn prepare(args: &ProjectArgs, store: Option<&JsonStore>) -> Result<Self> {
+    pub async fn prepare(
+        args: &ProjectArgs,
+        store: Option<&JsonStore>,
+        repair_foundry: bool,
+    ) -> Result<Self> {
         let forge_std_source = args
             .forge_std_source
             .as_ref()
@@ -54,7 +58,7 @@ impl ProjectSetup {
                 .canonicalize()
                 .map(|repo| manifest.layout.root.starts_with(repo))
                 .unwrap_or(false);
-            if owned_copy {
+            if owned_copy && repair_foundry {
                 // The repairs are idempotent; a copy an earlier stage made may predate a repair
                 // (a forge-std provisioned for the dynamic stage), so apply them again.
                 let repair = FoundryRepair {
@@ -90,12 +94,14 @@ impl ProjectSetup {
                 }
                 .materialize()
                 .await?;
-                let repair = FoundryRepair {
-                    root: root.clone(),
-                    forge_std_source: forge_std_source.clone(),
-                };
-                for change in repair.apply()? {
-                    tracing::info!("foundry repair: {change}");
+                if repair_foundry {
+                    let repair = FoundryRepair {
+                        root: root.clone(),
+                        forge_std_source: forge_std_source.clone(),
+                    };
+                    for change in repair.apply()? {
+                        tracing::info!("foundry repair: {change}");
+                    }
                 }
                 root
             }
@@ -182,7 +188,7 @@ impl AstSetup {
 /// Builds the LLMs from the CLI flags and the optional llmy config (`--llmy-config` /
 /// `LLMY_CONFIG`), defaulting the conversation dump into the output. Without a config every
 /// stage runs on the env/flag endpoint. With one, a profile named after stages (`draft`,
-/// `properties`, `row`, `plan`, `task`, `poc`, `verdict`, `merge`, or several joined by commas
+/// `properties`, `row`, `plan`, `task`, `poc`, `verdict`, `reflect`, `merge`, or several joined by commas
 /// such as `task,poc`) serves those stages as one client, so they share its spend cap and
 /// concurrency; every other stage runs on the default chain: `--llm-profiles`, else the
 /// config's `fallback`, else its one profile not named after a stage, else the env/flag
@@ -310,18 +316,30 @@ impl RunPipeline {
     }
 
     pub async fn run(self) -> Result<()> {
-        let store = JsonStore::new(std::path::absolute(&self.args.out)?);
+        let store = JsonStore::for_report_mode(
+            std::path::absolute(&self.args.out)?,
+            self.args.static_reasoning,
+        );
         tokio::fs::create_dir_all(&store.root).await?;
         let dimensions = self.dimensions()?;
-        let setup = ProjectSetup::prepare(&self.args.project, Some(&store)).await?;
-        let llms = LlmSetup::build(self.args.llm.clone(), &store).await?;
-        let solc = AstSetup {
-            forge_bin: self.args.forge.forge_bin.clone(),
-            root: setup.manifest.layout.root.clone(),
-            dir: store.layout.build_info_dir.clone(),
-        }
-        .load()
+        let setup = ProjectSetup::prepare(
+            &self.args.project,
+            Some(&store),
+            !self.args.static_reasoning,
+        )
         .await?;
+        let llms = LlmSetup::build(self.args.llm.clone(), &store).await?;
+        let solc = if self.args.static_reasoning {
+            None
+        } else {
+            AstSetup {
+                forge_bin: self.args.forge.forge_bin.clone(),
+                root: setup.manifest.layout.root.clone(),
+                dir: store.layout.build_info_dir.clone(),
+            }
+            .load()
+            .await?
+        };
         let harnesses = HarnessWorkspace::new(&setup.manifest.layout).root;
         let index = Arc::new(
             CodeIndex::build(
@@ -343,7 +361,7 @@ impl RunPipeline {
             module_source: self.args.module_source,
             read_file: !self.args.no_read_file,
         };
-        if self.args.until != Until::Matrix {
+        if !self.args.static_reasoning && self.args.until != Until::Matrix {
             Verifier::preflight(&setup.manifest.layout, &self.args.forge).await?;
         }
 
@@ -356,9 +374,19 @@ impl RunPipeline {
             llms: matrix_llms.clone(),
             settings: None,
         });
-        let output = matrix.run(dimensions).await?;
-        let units = output.tasks.units(self.args.matrix.task_mode, &output.scenarios);
-        store.write(&store.layout.units_file, &units).await?;
+        let (output, units) = if self.args.static_reasoning {
+            (
+                MatrixOutput::obligations_only(matrix.build_matrix(dimensions).await?),
+                Vec::new(),
+            )
+        } else {
+            let output = matrix.run(dimensions).await?;
+            let units = output
+                .tasks
+                .units(self.args.matrix.task_mode, &output.scenarios);
+            store.write(&store.layout.units_file, &units).await?;
+            (output, units)
+        };
         tracing::info!(
             "matrix stage done: {}; {}; {} unit(s); usage {}",
             output.matrix.describe(),
@@ -367,7 +395,8 @@ impl RunPipeline {
             matrix_llms.usage()
         );
         if self.args.until == Until::Matrix {
-            ReportStep::render_matrix_only(&store, &output, &units).await?;
+            ReportStep::render_matrix_only(&store, &output, &units, self.args.static_reasoning)
+                .await?;
             println!(
                 "matrix: {}; {}; {} unit(s) → {}",
                 output.matrix.describe(),
@@ -379,46 +408,79 @@ impl RunPipeline {
             return Ok(());
         }
 
-        let verify_llms = llms.scope("verify");
-        let conventions =
-            ProjectConventions::load(&setup.manifest.layout, setup.foundry_excerpt.clone()).await;
-        let verifier = Arc::new(
-            Verifier::new(
-                store.clone(),
-                tools.clone(),
+        let reviews = if self.args.static_reasoning {
+            let config = self.args.verify.to_config();
+            let reflector = Arc::new(StaticReflector {
+                store: store.clone(),
+                tools: tools.clone(),
+                scope: setup.manifest.scope.clone(),
+                llm: llms
+                    .of(Stage::Reflect)
+                    .scope(Some("reflect".to_owned()), None),
+                budget: config.verdict_budget,
+                concurrency: config.verdict_concurrency,
+                retries: config.verdict_retries,
+            });
+            Some(reflector.run(&output.matrix).await?)
+        } else {
+            let verify_llms = llms.scope("verify");
+            let conventions = ProjectConventions::load(
                 &setup.manifest.layout,
-                setup.manifest.scope.clone(),
-                conventions,
-                &self.args.forge,
-                self.args.verify.to_config(),
-                &verify_llms,
-                None,
+                setup.foundry_excerpt.clone(),
+                &tools.fence.hidden,
             )
-            .await?,
-        );
-        let records = verifier.clone().run_all(&output.matrix, &units).await?;
-        tracing::info!(
-            "verify stage done: {} records; usage {}",
-            records.len(),
-            verify_llms.usage()
-        );
+            .await;
+            let verifier = Arc::new(
+                Verifier::new(
+                    store.clone(),
+                    tools.clone(),
+                    &setup.manifest.layout,
+                    setup.manifest.scope.clone(),
+                    conventions,
+                    &self.args.forge,
+                    self.args.verify.to_config(),
+                    &verify_llms,
+                    None,
+                )
+                .await?,
+            );
+            let records = verifier.clone().run_all(&output.matrix, &units).await?;
+            tracing::info!(
+                "verify stage done: {} records; usage {}",
+                records.len(),
+                verify_llms.usage()
+            );
+            None
+        };
         if self.args.until == Until::Verify {
             Self::print_cost(&llms);
             return Ok(());
         }
-        let all_records = Verifier::load(&store).await?;
+        let all_records = if reviews.is_some() {
+            vec![]
+        } else {
+            Verifier::load(&store).await?
+        };
         ReportStep {
             store: store.clone(),
-            merger: ReportStep::merger(
-                tools,
-                setup.manifest.scope.clone(),
-                &self.args.merge,
-                llms.of(Stage::Merge).scope(Some("report".to_string()), None),
-            ),
-            no_merge: self.args.no_merge,
-            llm_cost_usd: llms.cost().round_dp(4).to_string(),
+            merger: (!self.args.no_merge).then(|| {
+                ReportStep::merger(
+                    tools,
+                    setup.manifest.scope.clone(),
+                    &self.args.merge,
+                    llms.of(Stage::Merge)
+                        .scope(Some("report".to_string()), None),
+                )
+            }),
+            llms: Some(llms.clone()),
         }
-        .render(&output.matrix, &output.tasks, &units, &all_records)
+        .render(
+            &output.matrix,
+            &output.tasks,
+            &units,
+            &all_records,
+            reviews.as_ref(),
+        )
         .await?;
         Self::print_cost(&llms);
         Ok(())
@@ -436,9 +498,8 @@ impl RunPipeline {
 /// Renders every report artifact from persisted data.
 pub struct ReportStep {
     pub store: JsonStore,
-    pub merger: FindingMerger,
-    pub no_merge: bool,
-    pub llm_cost_usd: String,
+    pub merger: Option<FindingMerger>,
+    pub llms: Option<StageLlms>,
 }
 
 impl ReportStep {
@@ -466,8 +527,17 @@ impl ReportStep {
         store: &JsonStore,
         output: &MatrixOutput,
         units: &[VerificationTask],
+        static_reasoning: bool,
     ) -> Result<()> {
-        let coverage = CoverageBuilder::build(&output.matrix, &output.tasks, units, &[], &[]);
+        let reviews = static_reasoning.then(StaticReviews::new);
+        let coverage = CoverageBuilder::build(
+            &output.matrix,
+            &output.tasks,
+            units,
+            &[],
+            &[],
+            reviews.as_ref(),
+        );
         store
             .write(&store.layout.report_dir.join("coverage.json"), &coverage)
             .await?;
@@ -480,6 +550,7 @@ impl ReportStep {
                     units,
                     &coverage,
                     &[],
+                    reviews.as_ref(),
                 ),
             )
             .await?;
@@ -492,9 +563,15 @@ impl ReportStep {
         tasks: &TaskSet,
         units: &[VerificationTask],
         records: &[VerificationRecord],
+        reviews: Option<&StaticReviews>,
     ) -> Result<()> {
-        let findings = FindingCollector::collect(records);
-        let clusters = if self.no_merge {
+        let findings = match reviews {
+            Some(reviews) => FindingCollector::from_static(reviews),
+            None => FindingCollector::collect(records),
+        };
+        let clusters = if let Some(merger) = &self.merger {
+            merger.merge(&findings).await?
+        } else {
             findings
                 .iter()
                 .map(|f| FindingCluster {
@@ -503,19 +580,22 @@ impl ReportStep {
                     root_cause: f.draft.root_cause.clone(),
                 })
                 .collect()
-        } else {
-            self.merger.merge(&findings).await?
         };
-        let coverage = CoverageBuilder::build(matrix, tasks, units, records, &findings);
-        let summary = ReportRenderer::summary(
+        let coverage = CoverageBuilder::build(matrix, tasks, units, records, &findings, reviews);
+        let mut summary = ReportRenderer::summary(
             matrix,
             tasks,
             units,
             records,
             &findings,
             &clusters,
-            self.llm_cost_usd.clone(),
+            self.llms
+                .as_ref()
+                .map(|clients| clients.cost().round_dp(4))
+                .unwrap_or_default()
+                .to_string(),
         );
+        summary.static_reviews = reviews.map_or(0, StaticReviews::len);
         let report = &self.store.layout.report_dir;
         self.store
             .write(&report.join("findings.json"), &findings)
@@ -532,17 +612,24 @@ impl ReportStep {
         self.store
             .write_text(
                 &report.join("coverage.md"),
-                &ReportRenderer::coverage_markdown(matrix, tasks, units, &coverage, records),
+                &ReportRenderer::coverage_markdown(
+                    matrix, tasks, units, &coverage, records, reviews,
+                ),
             )
             .await?;
         self.store
             .write_text(
                 &report.join("findings.md"),
-                &ReportRenderer::findings_markdown(&findings, &clusters, records),
+                &ReportRenderer::findings_markdown(
+                    &findings,
+                    &clusters,
+                    records,
+                    reviews.is_some(),
+                ),
             )
             .await?;
         println!(
-            "report: {} subjects, {} properties, {} cells ({} excluded), {} tasks, {} units, {} demonstrated, {} valid findings in {} clusters → {}",
+            "report: {} subjects, {} properties, {} cells ({} excluded), {} tasks, {} units, {} demonstrated, {} static reviews, {} valid findings in {} clusters → {}",
             summary.subjects,
             summary.properties,
             summary.cells,
@@ -550,6 +637,7 @@ impl ReportStep {
             summary.tasks,
             summary.units,
             summary.demonstrated,
+            summary.static_reviews,
             summary.valid_findings,
             summary.clusters,
             report.display()
@@ -564,7 +652,7 @@ impl InspectCommand {
     pub async fn run(args: InspectArgs) -> Result<()> {
         let mut project = args.project.clone();
         project.copy = false;
-        let setup = ProjectSetup::prepare(&project, None).await?;
+        let setup = ProjectSetup::prepare(&project, None, false).await?;
         let dir = match &args.build_info_dir {
             Some(dir) => dir.clone(),
             None => {
@@ -655,25 +743,34 @@ pub struct ReportCommand;
 
 impl ReportCommand {
     pub async fn run(args: ReportArgs) -> Result<()> {
-        let store = JsonStore::new(std::path::absolute(&args.out)?);
-        let output = MatrixStage::load(&store).await?.ok_or_else(|| {
-            eyre!(
-                "no matrix under {}; run `run --until matrix` first",
-                store.root.display()
+        let store =
+            JsonStore::for_report_mode(std::path::absolute(&args.out)?, args.static_reasoning);
+        let (output, units, records) = if args.static_reasoning {
+            let matrix = store
+                .read_optional(&store.layout.matrix_file)
+                .await?
+                .ok_or_else(|| eyre!("no saved matrix under {}", store.root.display()))?;
+            (
+                MatrixOutput::obligations_only(matrix),
+                Vec::new(),
+                Vec::new(),
             )
-        })?;
-        let records = Verifier::load(&store).await?;
-        let units: Vec<VerificationTask> = store
-            .read_optional(&store.layout.units_file)
-            .await?
-            .unwrap_or_default();
+        } else {
+            let output = MatrixStage::load(&store)
+                .await?
+                .ok_or_else(|| eyre!("no saved matrix under {}", store.root.display()))?;
+            let units = store
+                .read_optional(&store.layout.units_file)
+                .await?
+                .unwrap_or_default();
+            (output, units, Verifier::load(&store).await?)
+        };
         let manifest: ProjectManifest = store
             .read_optional(&store.layout.manifest_file)
             .await?
             .ok_or_else(|| eyre!("no manifest under {}", store.root.display()))?;
-        let llms = LlmSetup::build(args.llm.clone(), &store).await?;
         let build_info = store.layout.build_info_dir.join("build-info");
-        let solc = if build_info.is_dir() {
+        let solc = if !args.static_reasoning && build_info.is_dir() {
             Some(
                 SolcBuildInfo::load(manifest.layout.root.clone(), &build_info)
                     .await
@@ -692,26 +789,47 @@ impl ReportCommand {
             )
             .await?,
         );
-        ReportStep {
-            store: store.clone(),
-            merger: ReportStep::merger(
-                ProjectTools {
-                    index,
-                    fence: PathFence {
-                        hidden: vec![harnesses],
-                        own: None,
-                    },
-                    module_source: false,
-                    read_file: true,
-                },
-                manifest.scope.clone(),
+        let tools = ProjectTools {
+            index,
+            fence: PathFence {
+                hidden: vec![harnesses],
+                own: None,
+            },
+            module_source: false,
+            read_file: true,
+        };
+        let reviews = if args.static_reasoning {
+            Some(StaticReflector::load(&tools, &manifest.scope, &store, &output.matrix).await?)
+        } else {
+            None
+        };
+        let llms = if args.no_merge {
+            None
+        } else {
+            Some(LlmSetup::build(args.llm, &store).await?)
+        };
+        let merger = llms.as_ref().map(|clients| {
+            ReportStep::merger(
+                tools,
+                manifest.scope,
                 &args.merge,
-                llms.of(Stage::Merge).scope(Some("report".to_string()), None),
-            ),
-            no_merge: args.no_merge,
-            llm_cost_usd: llms.cost().round_dp(4).to_string(),
+                clients
+                    .of(Stage::Merge)
+                    .scope(Some("report".to_string()), None),
+            )
+        });
+        ReportStep {
+            store,
+            merger,
+            llms,
         }
-        .render(&output.matrix, &output.tasks, &units, &records)
+        .render(
+            &output.matrix,
+            &output.tasks,
+            &units,
+            &records,
+            reviews.as_ref(),
+        )
         .await
     }
 }
@@ -722,7 +840,7 @@ impl PreflightCommand {
     pub async fn run(args: PreflightArgs) -> Result<()> {
         let store = JsonStore::new(std::path::absolute(&args.out)?);
         tokio::fs::create_dir_all(&store.root).await?;
-        let setup = ProjectSetup::prepare(&args.project, Some(&store)).await?;
+        let setup = ProjectSetup::prepare(&args.project, Some(&store), true).await?;
         Verifier::preflight(&setup.manifest.layout, &args.forge).await?;
         println!("preflight ok: {}", setup.manifest.layout.root.display());
         Ok(())

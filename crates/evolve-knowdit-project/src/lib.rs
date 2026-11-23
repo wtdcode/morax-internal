@@ -23,7 +23,7 @@ pub mod tools;
 pub mod workspace;
 
 pub use ast_build::AstBuild;
-pub use conventions::ProjectConventions;
+pub use conventions::{FixtureLimits, ProjectConventions};
 pub use index::{CodeIndex, ExtentFunction, ExtentRelation, InventoryEntry};
 pub use layout::{FoundryToml, ProjectResolver};
 pub use repair::FoundryRepair;

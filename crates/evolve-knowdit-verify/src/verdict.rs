@@ -85,31 +85,32 @@ impl VerdictRunner {
                 return None;
             }
         };
-        let report_file = scratch.dir.join("lcov.info");
-        let _ = tokio::fs::remove_file(&report_file).await;
         if let Err(e) = tokio::fs::write(scratch.dir.join(filename), &attempt.harness_source).await
         {
             tracing::warn!("verdict {}: cannot write the harness for coverage: {e:#}", ctx.task_key);
             return None;
         }
+        // The scoped runner compiles only this directory's test and writes the report into the
+        // directory's own state, so a concurrent coverage run never overwrites it.
         let mut argv = vec![
             "coverage".to_string(),
             "--report".to_string(),
             "lcov".to_string(),
-            "--report-file".to_string(),
-            report_file.to_string_lossy().to_string(),
-            "--match-path".to_string(),
-            scratch.match_path_glob.clone(),
         ];
         for pair in violating.forge_args.windows(2) {
             if pair[0] == "--match-contract" || pair[0] == "--match-test" {
                 argv.extend(pair.iter().cloned());
             }
         }
-        if self.via_ir && self.runner.features().coverage_force_via_ir {
-            argv.push("--force-via-ir".to_string());
+        if self.via_ir
+            && let Some(flag) = self.runner.features().coverage_via_ir_flag()
+        {
+            argv.push(flag.to_string());
         }
-        match scratch.runner.run(RunKind::Coverage, &argv).await {
+        let ran = scratch.runner.run(RunKind::Coverage, &argv).await;
+        let report = tokio::fs::read_to_string(scratch.runner.coverage_report_path()).await;
+        scratch.release().await;
+        match ran {
             Ok(out) if out.timed_out => {
                 tracing::warn!("verdict {}: forge coverage timed out", ctx.task_key);
                 return None;
@@ -120,7 +121,7 @@ impl VerdictRunner {
                 return None;
             }
         }
-        let text = match tokio::fs::read_to_string(&report_file).await {
+        let text = match report {
             Ok(text) => text,
             Err(e) => {
                 // A compile failure under coverage (optimizer off: "stack too deep") writes none.
@@ -176,6 +177,7 @@ impl VerdictRunner {
                 debug_prefix: format!("{}-verdict-{}", self.debug_prefix, ctx.task_key),
                 settings: self.settings.clone(),
                 checkpoint: None,
+                cache_system_prompt: false,
             };
             let report = self.budget.run(&self.llm, request, &tool.accepted).await?;
             let submitted = tool.value.lock().unwrap_or_else(|p| p.into_inner()).take();

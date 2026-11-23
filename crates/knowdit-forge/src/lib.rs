@@ -9,6 +9,7 @@
 #[cfg(target_os = "linux")]
 mod cgroup;
 mod forge;
+mod isolation;
 
 pub use forge::{
     ForgeBackend, ForgeBackendKind, ForgeFeatures, ForgeOutput, ForgeRunner, ForgeTimeouts, RunKind,

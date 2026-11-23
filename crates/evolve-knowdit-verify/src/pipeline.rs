@@ -4,7 +4,7 @@ use std::sync::Arc;
 use clap::Args;
 use color_eyre::eyre::{Result, WrapErr};
 use evolve_knowdit_agent::{RunBudget, Stage, StageLlms};
-use evolve_knowdit_project::{ProjectConventions, ProjectTools};
+use evolve_knowdit_project::{FixtureLimits, ProjectConventions, ProjectTools};
 use evolve_knowdit_types::{
     CellRef, CoverageMatrix, FoundryLayout, JsonStore, ScopeContext, TaskOutcome,
     VerificationRecord, VerificationTask,
@@ -58,6 +58,29 @@ pub struct VerifyArgs {
     pub output_tail_bytes: usize,
     #[arg(long = "verify-list-test-files-max-depth", default_value_t = 5)]
     pub list_test_files_max_depth: usize,
+    /// Project inspection calls a PoC attempt may make before writing its first harness
+    /// (0 = unbounded).
+    #[arg(long = "verify-poc-pre-draft-reads", default_value_t = 6)]
+    pub poc_pre_draft_reads: usize,
+    /// Project inspection calls a PoC attempt may make between two forge runs once a harness
+    /// exists (0 = unbounded).
+    #[arg(long = "verify-poc-post-forge-reads", default_value_t = 4)]
+    pub poc_post_forge_reads: usize,
+    /// Bytes of the sequence's function source preloaded into the PoC prompt (0 = none).
+    #[arg(long = "verify-poc-sequence-source-bytes", default_value_t = 16_000)]
+    pub poc_sequence_source_bytes: usize,
+    /// Bytes of one sequence function's source preloaded into the PoC prompt.
+    #[arg(long = "verify-poc-sequence-entry-bytes", default_value_t = 4_000)]
+    pub poc_sequence_entry_bytes: usize,
+    /// Most relevant existing project tests preloaded into the PoC prompt (0 = none).
+    #[arg(long = "verify-poc-fixture-files", default_value_t = 3)]
+    pub poc_fixture_files: usize,
+    /// Bytes of one preloaded test file (its head: imports and setUp).
+    #[arg(long = "verify-poc-fixture-file-bytes", default_value_t = 8_000)]
+    pub poc_fixture_file_bytes: usize,
+    /// Bytes of all preloaded test files together.
+    #[arg(long = "verify-poc-fixture-bytes", default_value_t = 20_000)]
+    pub poc_fixture_bytes: usize,
     /// Only verify tasks whose key contains this substring.
     #[arg(long = "verify-task-filter")]
     pub task_filter: Option<String>,
@@ -83,6 +106,11 @@ pub struct VerifyConfig {
     pub verdict_retries: usize,
     pub output_tail_bytes: usize,
     pub list_test_files_max_depth: usize,
+    pub poc_pre_draft_reads: usize,
+    pub poc_post_forge_reads: usize,
+    pub poc_sequence_source_bytes: usize,
+    pub poc_sequence_entry_bytes: usize,
+    pub poc_fixtures: FixtureLimits,
     pub task_filter: Option<String>,
     pub skip_verdict: bool,
     pub force_poc: bool,
@@ -110,6 +138,15 @@ impl VerifyArgs {
             verdict_retries: self.verdict_retries,
             output_tail_bytes: self.output_tail_bytes,
             list_test_files_max_depth: self.list_test_files_max_depth,
+            poc_pre_draft_reads: self.poc_pre_draft_reads,
+            poc_post_forge_reads: self.poc_post_forge_reads,
+            poc_sequence_source_bytes: self.poc_sequence_source_bytes,
+            poc_sequence_entry_bytes: self.poc_sequence_entry_bytes,
+            poc_fixtures: FixtureLimits {
+                files: self.poc_fixture_files,
+                file_bytes: self.poc_fixture_file_bytes,
+                context_bytes: self.poc_fixture_bytes,
+            },
             task_filter: self.task_filter.clone(),
             skip_verdict: self.skip_verdict,
             force_poc: self.force_poc,
@@ -162,6 +199,11 @@ impl Verifier {
             force_poc: config.force_poc,
             output_tail_bytes: config.output_tail_bytes,
             list_test_files_max_depth: config.list_test_files_max_depth,
+            pre_draft_reads: config.poc_pre_draft_reads,
+            post_forge_reads: config.poc_post_forge_reads,
+            sequence_source_bytes: config.poc_sequence_source_bytes,
+            sequence_entry_bytes: config.poc_sequence_entry_bytes,
+            fixtures: config.poc_fixtures.clone(),
             debug_prefix: config.debug_prefix.clone(),
             llm: llms.of(Stage::Poc).clone(),
             settings: settings.clone(),

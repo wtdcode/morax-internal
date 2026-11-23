@@ -46,6 +46,8 @@ fn tail_utf8(s: &str, max_bytes: usize) -> &str {
 use color_eyre::eyre::{Result, WrapErr, eyre};
 use tokio::process::Command;
 
+use crate::isolation::HarnessIsolation;
+
 #[cfg(target_os = "linux")]
 use crate::cgroup::ScopedCgroup;
 
@@ -92,6 +94,21 @@ pub struct ForgeFeatures {
     /// viaIR for source-map fidelity reasons; the flag opts back in
     /// at the cost of some line-mapping accuracy).
     pub coverage_force_via_ir: bool,
+    /// Newer Foundry releases expose minimally optimized IR coverage instead.
+    pub coverage_ir_minimum: bool,
+}
+
+impl ForgeFeatures {
+    /// Select the coverage flag supported by the probed Forge binary.
+    pub fn coverage_via_ir_flag(&self) -> Option<&'static str> {
+        if self.coverage_force_via_ir {
+            Some("--force-via-ir")
+        } else if self.coverage_ir_minimum {
+            Some("--ir-minimum")
+        } else {
+            None
+        }
+    }
 }
 
 /// Forge invocation runtime. Combines the chosen spawn strategy
@@ -232,9 +249,8 @@ fn local_kind(binary: PathBuf, mem_cap_bytes: Option<u64>) -> Result<ForgeBacken
 }
 
 /// Probe the resolved backend for optional `forge coverage` flags.
-/// Currently we only care about `--force-via-ir`; if missing, callers
-/// that want via-IR coverage must either upgrade their forge or
-/// accept that coverage will not compile their project.
+/// Detect both the legacy force-IR flag and newer minimally optimized IR
+/// coverage. Via-IR-only projects need one of these to compile under coverage.
 ///
 /// Probing runs `forge coverage --help` through the same backend the
 /// fuzz pass would use (host binary direct, or
@@ -243,19 +259,18 @@ fn local_kind(binary: PathBuf, mem_cap_bytes: Option<u64>) -> Result<ForgeBacken
 /// binary.
 fn probe_features(kind: &ForgeBackendKind) -> ForgeFeatures {
     let help = coverage_help_output(kind).unwrap_or_default();
-    let coverage_force_via_ir = help.contains("--force-via-ir");
-    if !coverage_force_via_ir {
-        tracing::warn!(
-            "ForgeBackend: `forge coverage` does not support `--force-via-ir` on this binary. \
-             Coverage runs cannot use viaIR; via-IR-only projects may fail to compile under \
-             `forge coverage`. Upgrade foundry or pull a newer `--forge-docker-image`."
-        );
-    } else {
-        tracing::info!("ForgeBackend: `forge coverage --force-via-ir` supported");
+    let features = ForgeFeatures {
+        coverage_force_via_ir: help.contains("--force-via-ir"),
+        coverage_ir_minimum: help.contains("--ir-minimum"),
+    };
+    match features.coverage_via_ir_flag() {
+        Some(flag) => tracing::info!("ForgeBackend: `forge coverage {flag}` supported"),
+        None => tracing::warn!(
+            "ForgeBackend: `forge coverage` supports neither --force-via-ir nor --ir-minimum; \
+             via-IR-only projects may fail to compile under coverage"
+        ),
     }
-    ForgeFeatures {
-        coverage_force_via_ir,
-    }
+    features
 }
 
 /// Best-effort capture of `forge coverage --help`. Returns `None`
@@ -361,10 +376,10 @@ pub struct ForgeRunner {
     work_dir: PathBuf,
     timeouts: ForgeTimeouts,
     /// Optional override for the project's `test = '...'` foundry directive,
-    /// passed through `FOUNDRY_TEST=<path>` so forge only walks one
-    /// subdirectory and its dependency closure. Lets us isolate concurrent
-    /// per-spec harnesses from each other's compile errors.
+    /// passed through `FOUNDRY_TEST=<path>`. This alone does not isolate
+    /// harnesses when `src` also contains them; use `with_harness_dir` for that.
     test_dir_override: Option<PathBuf>,
+    isolation: Option<HarnessIsolation>,
 }
 
 impl ForgeRunner {
@@ -395,21 +410,82 @@ impl ForgeRunner {
             work_dir,
             timeouts,
             test_dir_override: None,
+            isolation: None,
         }
     }
 
     /// Return a copy of `self` with `FOUNDRY_TEST` set to the given path
-    /// for every forge invocation. Path may be absolute or relative to
-    /// `work_dir`.
+    /// for every forge invocation. Forge accepts a path relative to its
+    /// working directory here; an absolute path is silently ignored by some
+    /// Foundry versions, which then reports "No tests found" despite a valid
+    /// `--match-path`. Normalize contained absolute paths at this single
+    /// entry point so preflight and per-spec harness execution agree.
     pub fn with_test_dir(mut self, test_dir: PathBuf) -> Self {
-        self.test_dir_override = Some(test_dir);
+        self.isolation = None;
+        let canonical = std::fs::canonicalize(&test_dir).unwrap_or(test_dir);
+        self.test_dir_override = Some(
+            canonical
+                .strip_prefix(&self.work_dir)
+                .map(Path::to_path_buf)
+                .unwrap_or(canonical),
+        );
         self
     }
 
-    /// The working directory forge runs in. Callers (notably the
-    /// coverage-result reader) need this to find lcov.info on disk.
+    /// Scope compilation and artifacts to one generated attempt while keeping
+    /// the project's original source roots and independently compiled contracts.
+    /// The attempt must live under a dedicated harness directory in this project.
+    pub fn with_harness_dir(self, test_dir: PathBuf) -> Result<Self> {
+        let absolute = self.work_dir.join(test_dir);
+        let canonical = std::fs::canonicalize(&absolute).wrap_err_with(|| {
+            format!("failed to resolve harness directory {}", absolute.display())
+        })?;
+        let relative = canonical
+            .strip_prefix(&self.work_dir)
+            .wrap_err("harness directory must be inside the Forge project")?;
+        let isolation = HarnessIsolation::new(relative)?;
+        let state = isolation
+            .lcov
+            .parent()
+            .ok_or_else(|| eyre!("isolated coverage report has no parent directory"))?;
+        std::fs::create_dir_all(self.work_dir.join(state))
+            .wrap_err("failed to create isolated Forge state directory")?;
+        let mut runner = self.with_test_dir(canonical);
+        runner.isolation = Some(isolation);
+        Ok(runner)
+    }
+
+    /// The working directory forge runs in.
     pub fn work_dir(&self) -> &std::path::Path {
         &self.work_dir
+    }
+
+    /// Coverage output belongs to this attempt, never a concurrent sibling.
+    pub fn coverage_report_path(&self) -> PathBuf {
+        self.work_dir.join(
+            self.isolation
+                .as_ref()
+                .map(|scope| scope.lcov.as_path())
+                .unwrap_or(Path::new("lcov.info")),
+        )
+    }
+
+    /// Remove the isolated build artifacts, cache and coverage report of a finished attempt.
+    /// Each isolated attempt compiles the project into its own directory, so a long run would
+    /// otherwise keep one full set of artifacts per attempt. A runner without isolation owns
+    /// no private state and removes nothing.
+    pub async fn remove_build_state(&self) -> Result<()> {
+        let Some(scope) = &self.isolation else {
+            return Ok(());
+        };
+        let Some(state) = scope.lcov.parent() else {
+            return Ok(());
+        };
+        match tokio::fs::remove_dir_all(self.work_dir.join(state)).await {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).wrap_err("failed to remove isolated Forge state"),
+        }
     }
 
     /// Expose the probed feature set so per-spec tools can decide
@@ -461,16 +537,36 @@ impl ForgeRunner {
     /// dropped and the per-backend cleanup fires (kill child / docker kill /
     /// cgroup.kill).
     pub async fn run(&self, kind: RunKind, args: &[String]) -> Result<ForgeOutput> {
+        if kind == RunKind::Coverage && self.isolation.is_some() {
+            // A failed compiler run must not reuse a previous run's coverage.
+            match tokio::fs::remove_file(self.coverage_report_path()).await {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).wrap_err("failed to remove stale coverage report"),
+            }
+        }
         let start = Instant::now();
         let handle = self.spawn(args)?;
         let timeout = self.timeouts.for_kind(kind);
         let outcome = tokio::time::timeout(timeout, handle.wait_with_output()).await;
         let duration_ms = start.elapsed().as_millis() as i64;
         match outcome {
-            Ok(Ok(out)) => Ok(ForgeOutput {
+            Ok(Ok(Some(out))) => Ok(ForgeOutput {
                 exit_code: out.status.code().unwrap_or(-2),
                 stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
                 stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+                duration_ms,
+                timed_out: false,
+            }),
+            Ok(Ok(None)) => Ok(ForgeOutput {
+                exit_code: -3,
+                stdout: String::new(),
+                stderr: format!(
+                    "knowdit: forge output exceeded {} MiB and the run was killed. \
+                     Shrink loop iteration counts and per-iteration console.log calls \
+                     in the harness, then run again.",
+                    MAX_STREAM_BYTES >> 20
+                ),
                 duration_ms,
                 timed_out: false,
             }),
@@ -538,22 +634,14 @@ contract KnowditPreflight is Test {
             .await
             .wrap_err_with(|| format!("preflight: failed to write {}", test_path.display()))?;
 
-        // Reuse the same FOUNDRY_TEST + --match-path scoping the per-spec
-        // runner uses, so this smoke test doesn't drag any existing
-        // harness file into its compile graph.
-        let canonical_pre =
-            std::fs::canonicalize(&preflight_dir).unwrap_or_else(|_| preflight_dir.clone());
-        let pre_rel = canonical_pre
-            .strip_prefix(self.work_dir())
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|_| canonical_pre.clone());
-        let scoped = self.clone().with_test_dir(preflight_dir.clone());
+        // Reuse the same FOUNDRY_TEST directory scoping the per-spec runner
+        // uses, so this smoke test doesn't drag any existing harness file
+        // into its compile graph.
+        let scoped = self.clone().with_harness_dir(preflight_dir.clone())?;
         let argv: Vec<String> = vec![
             "test".to_string(),
             "--match-contract".to_string(),
             "KnowditPreflight".to_string(),
-            "--match-path".to_string(),
-            format!("{}/*", pre_rel.to_string_lossy().trim_end_matches('/')),
             "--fuzz-runs".to_string(),
             "1".to_string(),
         ];
@@ -607,18 +695,32 @@ contract KnowditPreflight is Test {
     /// Spawn the forge invocation and return a [`ForgeHandle`] whose
     /// `Drop` performs backend-specific cleanup.
     fn spawn(&self, args: &[String]) -> Result<ForgeHandle> {
-        let test_env = self
-            .test_dir_override
-            .as_ref()
-            .map(|p| ("FOUNDRY_TEST", p.clone()));
+        let mut args = args.to_vec();
+        let mut env = Vec::new();
+        if let Some(test_dir) = &self.test_dir_override {
+            env.push(("FOUNDRY_TEST", test_dir.clone()));
+        }
+        if let Some(scope) = &self.isolation {
+            for pattern in &scope.skip {
+                args.extend(["--skip".to_string(), pattern.clone()]);
+            }
+            env.push(("FOUNDRY_OUT", scope.out.clone()));
+            env.push(("FOUNDRY_CACHE_PATH", scope.cache.clone()));
+            if args.first().map(String::as_str) == Some("coverage") {
+                args.extend([
+                    "--report-file".to_string(),
+                    scope.lcov.display().to_string(),
+                ]);
+            }
+        }
 
         match &self.backend.kind {
             ForgeBackendKind::LocalDirect { binary } => {
                 let mut cmd = Command::new(binary);
-                cmd.args(args)
+                cmd.args(&args)
                     .current_dir(&self.work_dir)
                     .kill_on_drop(true);
-                if let Some((k, v)) = &test_env {
+                for (k, v) in &env {
                     cmd.env(k, v);
                 }
                 let child = cmd
@@ -643,10 +745,10 @@ contract KnowditPreflight is Test {
                     .map_err(|e| eyre!("failed to create cgroup {cgroup_parent}/{cg_name}: {e}"))?;
 
                 let mut cmd = Command::new(binary);
-                cmd.args(args)
+                cmd.args(&args)
                     .current_dir(&self.work_dir)
                     .kill_on_drop(true);
-                if let Some((k, v)) = &test_env {
+                for (k, v) in &env {
                     cmd.env(k, v);
                 }
                 let child = cmd
@@ -697,13 +799,13 @@ contract KnowditPreflight is Test {
                     cmd.arg(format!("--memory={mem_max_bytes}b"))
                         .arg(format!("--memory-swap={mem_max_bytes}b"));
                 }
-                if let Some((k, v)) = &test_env {
+                for (k, v) in &env {
                     cmd.arg("-e").arg(format!("{k}={}", v.display()));
                 }
                 cmd.arg("--entrypoint")
                     .arg("/usr/local/bin/forge")
                     .arg(image)
-                    .args(args)
+                    .args(&args)
                     .kill_on_drop(true);
                 let child = cmd
                     .stdin(std::process::Stdio::null())
@@ -761,12 +863,51 @@ impl ForgeHandle {
     /// Block until the child exits and collect stdout/stderr. `Drop` runs
     /// when this future resolves (or is cancelled), so backend cleanup
     /// fires on every path.
-    async fn wait_with_output(mut self) -> std::io::Result<std::process::Output> {
-        let child = self
+    ///
+    /// Each stream is read up to [`MAX_STREAM_BYTES`]. Past that the child is
+    /// killed and `Ok(None)` returned: a harness looping over traced calls can
+    /// otherwise emit hundreds of GiB that the caller would buffer, copy and
+    /// parse whole.
+    async fn wait_with_output(mut self) -> std::io::Result<Option<std::process::Output>> {
+        let mut child = self
             .take_child()
             .expect("ForgeHandle::wait_with_output: child already consumed");
-        child.wait_with_output().await
+        let stdout = child.stdout.take().expect("forge stdout is piped");
+        let stderr = child.stderr.take().expect("forge stderr is piped");
+        match tokio::try_join!(read_capped(stdout), read_capped(stderr)) {
+            Ok((stdout, stderr)) => Ok(Some(std::process::Output {
+                status: child.wait().await?,
+                stdout,
+                stderr,
+            })),
+            Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => {
+                // `kill_on_drop` only covers the direct child; `self`'s Drop
+                // then tears down the cgroup / container.
+                let _ = child.start_kill();
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
     }
+}
+
+/// Per-stream cap on captured forge output. A `-vv` result for one harness is
+/// well under 1 MiB.
+const MAX_STREAM_BYTES: u64 = 64 << 20;
+
+/// Read `stream` to EOF, failing with `FileTooLarge` once it passes
+/// [`MAX_STREAM_BYTES`] so `try_join!` stops reading the other stream too.
+async fn read_capped(stream: impl tokio::io::AsyncRead + Unpin) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::new();
+    stream
+        .take(MAX_STREAM_BYTES + 1)
+        .read_to_end(&mut buf)
+        .await?;
+    if buf.len() as u64 > MAX_STREAM_BYTES {
+        return Err(std::io::Error::from(std::io::ErrorKind::FileTooLarge));
+    }
+    Ok(buf)
 }
 
 impl Drop for ForgeHandle {
@@ -806,4 +947,51 @@ pub struct ForgeOutput {
     pub stderr: String,
     pub duration_ms: i64,
     pub timed_out: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sh_runner() -> ForgeRunner {
+        let backend = ForgeBackend {
+            kind: ForgeBackendKind::LocalDirect {
+                binary: PathBuf::from("/bin/sh"),
+            },
+            features: ForgeFeatures::default(),
+        };
+        let timeouts = ForgeTimeouts {
+            test: Duration::from_secs(60),
+            coverage: Duration::from_secs(60),
+        };
+        ForgeRunner::new(backend, std::env::temp_dir(), timeouts)
+    }
+
+    fn sh(script: &str) -> Vec<String> {
+        vec!["-c".to_string(), script.to_string()]
+    }
+
+    #[tokio::test]
+    async fn run_captures_small_output() {
+        let out = sh_runner()
+            .run(RunKind::Test, &sh("echo ok; echo err >&2; exit 3"))
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, 3);
+        assert_eq!(out.stdout, "ok\n");
+        assert_eq!(out.stderr, "err\n");
+    }
+
+    #[tokio::test]
+    async fn run_kills_forge_past_output_cap() {
+        // Unbounded output must end the run instead of filling memory.
+        let out = sh_runner()
+            .run(RunKind::Test, &sh("yes knowdit"))
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, -3);
+        assert!(out.stdout.is_empty());
+        assert!(out.stderr.contains("exceeded"));
+        assert!(!out.timed_out);
+    }
 }
