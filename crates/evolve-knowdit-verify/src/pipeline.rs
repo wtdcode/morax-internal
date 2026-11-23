@@ -81,9 +81,9 @@ pub struct VerifyArgs {
     /// Bytes of all preloaded test files together.
     #[arg(long = "verify-poc-fixture-bytes", default_value_t = 20_000)]
     pub poc_fixture_bytes: usize,
-    /// Only verify tasks whose key contains this substring.
-    #[arg(long = "verify-task-filter")]
-    pub task_filter: Option<String>,
+    /// Only verify tasks whose key contains one of these substrings (comma-separated).
+    #[arg(long = "verify-task-filter", value_delimiter = ',')]
+    pub task_filter: Vec<String>,
     /// Record demonstrated violations without running the verdict agent.
     #[arg(long = "verify-skip-verdict", default_value_t = false)]
     pub skip_verdict: bool,
@@ -111,7 +111,7 @@ pub struct VerifyConfig {
     pub poc_sequence_source_bytes: usize,
     pub poc_sequence_entry_bytes: usize,
     pub poc_fixtures: FixtureLimits,
-    pub task_filter: Option<String>,
+    pub task_filter: Vec<String>,
     pub skip_verdict: bool,
     pub force_poc: bool,
     pub debug_prefix: String,
@@ -442,10 +442,12 @@ impl Verifier {
             .iter()
             .map(|unit| TaskContext::new(matrix, unit))
             .filter(|ctx| {
-                self.config
-                    .task_filter
-                    .as_ref()
-                    .is_none_or(|filter| ctx.task_key.contains(filter.as_str()))
+                self.config.task_filter.is_empty()
+                    || self
+                        .config
+                        .task_filter
+                        .iter()
+                        .any(|filter| ctx.task_key.contains(filter.as_str()))
             })
             .collect();
         let total = contexts.len();
