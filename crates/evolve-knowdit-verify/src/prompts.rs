@@ -74,6 +74,9 @@ pub struct PocContext {
     pub sequence_source: Option<String>,
     /// The existing project tests most relevant to the task.
     pub fixtures: Option<String>,
+    /// Project test files (root-relative) whose `setUp` reverts on this local EVM, with the
+    /// failure.
+    pub unusable_fixtures: Vec<(String, String)>,
     /// The attempt's inspection budget (0 = unbounded), stated so the agent can plan for it.
     pub pre_draft_reads: usize,
     pub post_forge_reads: usize,
@@ -101,6 +104,12 @@ impl PocContext {
             out.push_str(&format!(
                 "\n# Source of the sequence\n\nThe functions the task's sequence names, read from the project files. Do not read a body shown here again; read only what it leaves out (bases, modifiers, internal helpers, entries marked unresolved or truncated).\n\n{source}"
             ));
+        }
+        if !self.unusable_fixtures.is_empty() {
+            out.push_str("\n# Project tests that do not run here\n\nThe `setUp` of these project tests reverts on this fresh local EVM (they expect a fork or contracts already deployed at fixed addresses). Do not inherit their contracts or call their setup helpers; read them only for constructor arguments, and deploy what the task needs yourself.\n\n");
+            for (path, reason) in &self.unusable_fixtures {
+                out.push_str(&format!("- `{path}`: {reason}\n"));
+            }
         }
         if let Some(fixtures) = &self.fixtures {
             out.push_str(&format!(

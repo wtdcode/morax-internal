@@ -118,6 +118,21 @@ impl PocRunner {
                 )
                 .await,
             fixtures: self.conventions.render_fixtures(&ctx.task, &self.fixtures).await,
+            unusable_fixtures: self
+                .conventions
+                .unusable_fixtures
+                .iter()
+                .take(self.fixtures.unusable_listed)
+                .map(|(path, reason)| {
+                    (
+                        path.strip_prefix(&self.conventions.root)
+                            .unwrap_or(path)
+                            .display()
+                            .to_string(),
+                        reason.chars().take(160).collect(),
+                    )
+                })
+                .collect(),
             pre_draft_reads: self.pre_draft_reads,
             post_forge_reads: self.post_forge_reads,
         };

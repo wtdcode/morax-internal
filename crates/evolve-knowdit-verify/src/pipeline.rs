@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use knowdit_forge::{ForgeBackend, ForgeRunner, ForgeTimeouts};
 
+use crate::fixture::FixtureProbe;
 use crate::forge::ForgeArgs;
 use crate::harness::HarnessWorkspace;
 use crate::poc::{PocOutcome, PocRunner};
@@ -81,6 +82,17 @@ pub struct VerifyArgs {
     /// Bytes of all preloaded test files together.
     #[arg(long = "verify-poc-fixture-bytes", default_value_t = 20_000)]
     pub poc_fixture_bytes: usize,
+    /// Time limit of the one run of the project's own tests that finds the test files whose
+    /// `setUp` fails on the local EVM (0 = no probe; every test stays a fixture candidate).
+    #[arg(long = "verify-fixture-probe-secs", default_value_t = 1800)]
+    pub fixture_probe_secs: u64,
+    /// A test file counts as not running on the local EVM when at most this percentage of its
+    /// run tests pass (a failing `setUp` always counts).
+    #[arg(long = "verify-fixture-probe-max-pass-percent", default_value_t = 10)]
+    pub fixture_probe_max_pass_percent: usize,
+    /// Most test files the PoC prompt lists as failing in `setUp` on the local EVM.
+    #[arg(long = "verify-poc-unusable-fixtures-listed", default_value_t = 20)]
+    pub poc_unusable_fixtures_listed: usize,
     /// Only verify tasks whose key contains one of these substrings (comma-separated).
     #[arg(long = "verify-task-filter", value_delimiter = ',')]
     pub task_filter: Vec<String>,
@@ -123,6 +135,8 @@ pub struct VerifyConfig {
     pub poc_sequence_source_bytes: usize,
     pub poc_sequence_entry_bytes: usize,
     pub poc_fixtures: FixtureLimits,
+    pub fixture_probe_secs: u64,
+    pub fixture_probe_max_pass_percent: usize,
     pub task_filter: Vec<String>,
     pub skip_verdict: bool,
     pub force_poc: bool,
@@ -161,7 +175,10 @@ impl VerifyArgs {
                 files: self.poc_fixture_files,
                 file_bytes: self.poc_fixture_file_bytes,
                 context_bytes: self.poc_fixture_bytes,
+                unusable_listed: self.poc_unusable_fixtures_listed,
             },
+            fixture_probe_secs: self.fixture_probe_secs,
+            fixture_probe_max_pass_percent: self.fixture_probe_max_pass_percent,
             task_filter: self.task_filter.clone(),
             skip_verdict: self.skip_verdict,
             force_poc: self.force_poc,
@@ -203,7 +220,30 @@ impl Verifier {
         llms: &StageLlms,
         settings: Option<LLMSettings>,
     ) -> Result<Self> {
-        let (workspace, runner) = Self::preflight(layout, forge).await?;
+        let (workspace, runner, backend) = Self::preflight(layout, forge).await?;
+        let mut conventions = conventions;
+        if config.fixture_probe_secs > 0 {
+            let limit = Duration::from_secs(config.fixture_probe_secs);
+            let probe_runner = ForgeRunner::new(
+                backend,
+                layout.root.clone(),
+                ForgeTimeouts {
+                    test: limit,
+                    coverage: limit,
+                },
+            );
+            let probe = FixtureProbe::load_or_run(
+                &store,
+                &probe_runner,
+                config.fixture_probe_max_pass_percent,
+            )
+            .await?;
+            conventions.unusable_fixtures = probe
+                .broken
+                .into_iter()
+                .map(|(file, reason)| (layout.root.join(file), reason))
+                .collect();
+        }
         let poc = PocRunner {
             tools: tools.clone(),
             conventions: Arc::new(conventions),
@@ -254,7 +294,7 @@ impl Verifier {
     pub async fn preflight(
         layout: &FoundryLayout,
         forge: &ForgeArgs,
-    ) -> Result<(HarnessWorkspace, ForgeRunner)> {
+    ) -> Result<(HarnessWorkspace, ForgeRunner, ForgeBackend)> {
         let mut workspace = HarnessWorkspace::new(layout);
         workspace.ensure().await?;
         let mem_cap_bytes = (forge.mem_cap_gb > 0).then(|| forge.mem_cap_gb << 30);
@@ -267,11 +307,11 @@ impl Verifier {
             test: Duration::from_secs(forge.timeout_secs),
             coverage: Duration::from_secs(forge.timeout_secs),
         };
-        let runner = ForgeRunner::new(backend, layout.root.clone(), timeouts);
+        let runner = ForgeRunner::new(backend.clone(), layout.root.clone(), timeouts);
         runner
             .preflight(&workspace.root, &layout.forge_std_test_import())
             .await?;
-        Ok((workspace, runner))
+        Ok((workspace, runner, backend))
     }
 
     /// One task end to end; an existing record is reused. `poc_slot` is the PoC slot the

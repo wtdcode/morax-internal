@@ -29,6 +29,8 @@ pub struct RunLayout {
     pub poc_dir: PathBuf,
     /// Aborted records a resumed run ran again, kept as `<unit>-<finished at>.json`.
     pub aborted_dir: PathBuf,
+    /// Which project tests fail in `setUp` on the local EVM, probed once per run.
+    pub fixture_probe_file: PathBuf,
     pub report_dir: PathBuf,
 }
 
@@ -52,6 +54,7 @@ impl RunLayout {
             reflections_dir: verify_dir.join("reflections"),
             poc_dir: verify_dir.join("poc"),
             aborted_dir: verify_dir.join("aborted"),
+            fixture_probe_file: root.join("fixture-probe.json"),
             verify_dir,
             report_dir: root.join("report"),
         }

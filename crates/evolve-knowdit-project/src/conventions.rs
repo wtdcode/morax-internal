@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use evolve_knowdit_types::{FoundryLayout, OutputExcerpt, VerificationTask};
@@ -12,6 +12,8 @@ pub struct FixtureLimits {
     pub file_bytes: usize,
     /// Bytes of the whole block.
     pub context_bytes: usize,
+    /// Most test files listed as failing in `setUp` on the local EVM.
+    pub unusable_listed: usize,
 }
 
 /// The facts a harness-writing agent needs to produce a test that compiles inside this
@@ -30,6 +32,9 @@ pub struct ProjectConventions {
     /// Every Solidity file under the test directory, generated harnesses and vendored or build
     /// trees excluded: the candidates for a preloaded fixture.
     pub test_files: Vec<PathBuf>,
+    /// Test files whose `setUp` reverts on the local EVM the reproductions run on (a fork or a
+    /// deployed address the project's CI provides), with the reason: never preloaded.
+    pub unusable_fixtures: BTreeMap<PathBuf, String>,
 }
 
 impl ProjectConventions {
@@ -69,6 +74,7 @@ impl ProjectConventions {
             solc: layout.solc.clone(),
             forge_std_test: layout.forge_std_test_import(),
             test_files: tests,
+            unusable_fixtures: BTreeMap::new(),
         }
     }
 
@@ -169,7 +175,11 @@ impl ProjectConventions {
             return None;
         }
         let mut ranked = Vec::new();
-        for path in &self.test_files {
+        for path in self
+            .test_files
+            .iter()
+            .filter(|p| !self.unusable_fixtures.contains_key(*p))
+        {
             let Ok(source) = tokio::fs::read_to_string(path).await else {
                 continue;
             };
@@ -381,6 +391,7 @@ mod tests {
             files: 1,
             file_bytes: 8_000,
             context_bytes: 20_000,
+            unusable_listed: 20,
         };
         let rendered = conventions
             .render_fixtures(&task(), &limits)
@@ -395,8 +406,26 @@ mod tests {
             "{rendered}"
         );
         assert!(!rendered.contains("Generic"), "{rendered}");
-        let none = FixtureLimits { files: 0, ..limits };
+        let none = FixtureLimits { files: 0, ..limits.clone() };
         assert!(conventions.render_fixtures(&task(), &none).await.is_none());
+        // A fixture whose setUp fails on the local EVM is never offered.
+        let mut conventions = conventions;
+        let setup = conventions
+            .test_files
+            .iter()
+            .find(|p| p.ends_with("test/unit/VaultSetup.t.sol"))
+            .cloned()
+            .expect("the setup fixture");
+        conventions
+            .unusable_fixtures
+            .insert(setup, "setup failed: call to non-contract".to_string());
+        let rendered = conventions.render_fixtures(&task(), &limits).await;
+        assert!(
+            rendered
+                .as_deref()
+                .is_none_or(|r| !r.contains("VaultSetup")),
+            "{rendered:?}"
+        );
         std::fs::remove_dir_all(&root).expect("cleanup");
     }
 
@@ -426,6 +455,7 @@ mod tests {
             files: 3,
             file_bytes: 8_000,
             context_bytes: 20_000,
+            unusable_listed: 20,
         };
         let rendered = conventions
             .render_fixtures(&task(), &limits)

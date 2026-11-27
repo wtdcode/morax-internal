@@ -13,6 +13,7 @@
 //!                               VerdictRunner ──▶ Verdict ──▶ VerificationRecord (persisted)
 //! ```
 
+pub mod fixture;
 pub mod forge;
 pub mod harness;
 pub mod pipeline;
