@@ -302,6 +302,30 @@ pub struct RunPipeline {
 }
 
 impl RunPipeline {
+    /// The source review of every obligation: the whole report in static mode, the leads of
+    /// the dynamic stage with `--verify-static-leads`.
+    fn reflector(
+        &self,
+        store: &JsonStore,
+        tools: &ProjectTools,
+        manifest: &ProjectManifest,
+        llms: &StageLlms,
+    ) -> Arc<StaticReflector> {
+        let config = self.args.verify.to_config();
+        Arc::new(StaticReflector {
+            store: store.clone(),
+            tools: tools.clone(),
+            scope: manifest.scope.clone(),
+            llm: llms
+                .of(Stage::Reflect)
+                .scope(Some("reflect".to_owned()), None),
+            budget: config.verdict_budget,
+            concurrency: config.verdict_concurrency,
+            retries: config.verdict_retries,
+            followups: config.static_followups,
+        })
+    }
+
     fn dimensions(&self) -> Result<Vec<Dimension>> {
         let mut out = Vec::new();
         for raw in &self.args.dimensions {
@@ -374,7 +398,7 @@ impl RunPipeline {
             llms: matrix_llms.clone(),
             settings: None,
         });
-        let (output, units) = if self.args.static_reasoning {
+        let (output, mut units) = if self.args.static_reasoning {
             (
                 MatrixOutput::obligations_only(matrix.build_matrix(dimensions).await?),
                 Vec::new(),
@@ -409,20 +433,24 @@ impl RunPipeline {
         }
 
         let reviews = if self.args.static_reasoning {
-            let config = self.args.verify.to_config();
-            let reflector = Arc::new(StaticReflector {
-                store: store.clone(),
-                tools: tools.clone(),
-                scope: setup.manifest.scope.clone(),
-                llm: llms
-                    .of(Stage::Reflect)
-                    .scope(Some("reflect".to_owned()), None),
-                budget: config.verdict_budget,
-                concurrency: config.verdict_concurrency,
-                retries: config.verdict_retries,
-            });
+            let reflector = self.reflector(&store, &tools, &setup.manifest, &llms);
             Some(reflector.run(&output.matrix).await?)
         } else {
+            if self.args.verify.static_leads {
+                let reviews = self
+                    .reflector(&store, &tools, &setup.manifest, &llms)
+                    .run(&output.matrix)
+                    .await?;
+                // Leads go first so each (cell, task) pair starts with what the review found.
+                let leads = output.tasks.lead_units(&reviews);
+                tracing::info!(
+                    "static review done: {} cell(s) reviewed, {} lead unit(s) added",
+                    reviews.len(),
+                    leads.len()
+                );
+                units.splice(0..0, leads);
+                store.write(&store.layout.units_file, &units).await?;
+            }
             let verify_llms = llms.scope("verify");
             let conventions = ProjectConventions::load(
                 &setup.manifest.layout,

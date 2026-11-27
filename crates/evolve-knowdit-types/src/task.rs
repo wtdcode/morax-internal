@@ -4,6 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::matrix::CellRef;
+use crate::reflection::StaticReviews;
 
 /// One call of the sequence a task's violation requires.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -377,6 +378,94 @@ impl TaskSet {
         units.into_iter().map(|(_, unit)| unit).collect()
     }
 
+    /// One unit per violation a static review of a cell confirmed (`<cell key>-R01`, `-R02`,
+    /// ...): the unit pursues that violation, naming its faulty code and trigger, so the
+    /// dynamic stage tests what a source reading found rather than only the scenarios written
+    /// before it. A unit carries the cell's task's cells and inputs when the cell has a task.
+    pub fn lead_units(&self, reviews: &StaticReviews) -> Vec<VerificationTask> {
+        let mut units = Vec::new();
+        for review in reviews.values() {
+            let task = self
+                .tasks
+                .iter()
+                .find(|t| t.cells.iter().any(|c| c.cell == review.cell));
+            for (rank, (verdict, assessment)) in review.findings().into_iter().enumerate() {
+                let finding = &assessment.finding;
+                let cells = match task {
+                    Some(t) => t.cells.clone(),
+                    None => vec![TaskCell {
+                        cell: review.cell.clone(),
+                        violation: finding.impact.clone(),
+                    }],
+                };
+                let observe = cells
+                    .iter()
+                    .map(|c| format!("{}: {}", c.cell, c.violation))
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                // The faulty function, from `Contract.function (path:lines)`, leads the
+                // sequence so its source is preloaded; the task's function follows when it
+                // differs.
+                let faulty = finding
+                    .location
+                    .split(" (")
+                    .next()
+                    .and_then(|head| head.trim().rsplit_once('.'))
+                    .filter(|(c, f)| {
+                        [c, f].iter().all(|id| {
+                            !id.is_empty()
+                                && id.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                        })
+                    })
+                    .map(|(c, f)| FunctionRef {
+                        contract: c.to_string(),
+                        function: f.to_string(),
+                    });
+                let mut sequence = Vec::new();
+                if let Some(f) = &faulty {
+                    sequence.push(CallStep {
+                        caller: "unprivileged caller (or the party the claim names)".to_string(),
+                        contract: f.contract.clone(),
+                        function: f.function.clone(),
+                        intention: "reach the faulty code the claim names, through the external entry its trigger describes".to_string(),
+                    });
+                }
+                if let Some(f) = task.and_then(|t| t.function.as_ref())
+                    && faulty.as_ref() != Some(f)
+                {
+                    sequence.push(CallStep {
+                        caller: "unprivileged caller (or the party the claim names)".to_string(),
+                        contract: f.contract.clone(),
+                        function: f.function.clone(),
+                        intention: "the operation the cell's obligation binds, when the trigger goes through it".to_string(),
+                    });
+                }
+                units.push(VerificationTask {
+                    id: format!("{}-R{:02}", review.cell.key(), rank + 1),
+                    title: finding.title.clone(),
+                    cells,
+                    function: task.and_then(|t| t.function.clone()).or(faulty),
+                    claim: format!(
+                        "A reading of the source, not yet confirmed by any run, claims this violation; reproduce it or refute it. Root cause: {}. Location: {}. Mechanism: {} Trigger and consequence as derived from the source: {}",
+                        finding.root_cause.trim(),
+                        finding.location.trim(),
+                        finding.description.trim(),
+                        verdict.rationale.trim()
+                    ),
+                    consumes: task.map(|t| t.consumes.clone()).unwrap_or_default(),
+                    binds: task.map(|t| t.binds.clone()).unwrap_or_default(),
+                    setup: "Build the state the claim's trigger needs: deploy and initialise the contracts, fund the accounts, create the positions or records other users hold, and bring about the preconditions the claim names (prices, elapsed time, external outcomes, ordinary operations of trusted roles). Use the project's own tests as the model. Everything not built is empty.".to_string(),
+                    sequence,
+                    violation_condition: format!(
+                        "after the sequence, the harm the claim describes: {} (the cell's promise: {observe})",
+                        finding.impact.trim()
+                    ),
+                });
+            }
+        }
+        units
+    }
+
     pub fn describe(&self) -> String {
         let functions: std::collections::BTreeSet<String> = self
             .tasks
@@ -539,5 +628,74 @@ mod tests {
             ScenarioSet { scenarios: vec![scenario("s", &["amount"])] },
         )]);
         assert!(set.units(TaskMode::Subtask, &scenarios).is_empty());
+    }
+
+    #[test]
+    fn every_confirmed_review_pass_becomes_a_lead_unit_on_the_faulty_function() {
+        use crate::reflection::{
+            StaticAssessment, StaticClass, StaticPass, StaticReflection, StaticVerdict,
+        };
+        use crate::verify::{FindingDraft, Severity};
+        let confirmed = |location: &str| StaticPass {
+            verdict: StaticVerdict {
+                class: StaticClass::ValidFinding,
+                rationale: "the trigger".to_string(),
+                evidence: "src/V.sol:3".to_string(),
+                ruled_out_claim: None,
+            },
+            assessment: Some(StaticAssessment {
+                finding: FindingDraft {
+                    title: "title".to_string(),
+                    severity: Severity::Medium,
+                    location: location.to_string(),
+                    root_cause: "g: wrong".to_string(),
+                    description: "mechanism.".to_string(),
+                    impact: "holders lose".to_string(),
+                    recommendation: "fix".to_string(),
+                },
+                severity_reason: "bounded".to_string(),
+            }),
+        };
+        let first = confirmed("V.g (src/V.sol:1-9)");
+        let cell = CellRef {
+            subject_id: "OF01".to_string(),
+            property_id: "P02".to_string(),
+        };
+        let review = StaticReflection {
+            cell: cell.clone(),
+            input_digest: String::new(),
+            verdict: first.verdict,
+            assessment: first.assessment,
+            followups: vec![
+                StaticPass {
+                    verdict: StaticVerdict {
+                        class: StaticClass::OutOfScope,
+                        rationale: "known".to_string(),
+                        evidence: "README.md:4".to_string(),
+                        ruled_out_claim: Some("listed".to_string()),
+                    },
+                    assessment: None,
+                },
+                confirmed("C.f (src/C.sol:1-2)"),
+            ],
+        };
+        assert_eq!(review.class(), StaticClass::ValidFinding);
+        assert!(review.is_complete(1));
+        let tasks = TaskSet {
+            tasks: vec![task("OF01xP02", &["amount"], &[])],
+        };
+        let reviews = BTreeMap::from([(cell, review)]);
+        let leads = tasks.lead_units(&reviews);
+        let ids: Vec<&str> = leads.iter().map(|u| u.id.as_str()).collect();
+        assert_eq!(ids, ["OF01xP02-R01", "OF01xP02-R02"]);
+        let steps: Vec<String> = leads[0]
+            .sequence
+            .iter()
+            .map(|s| format!("{}.{}", s.contract, s.function))
+            .collect();
+        assert_eq!(steps, ["V.g", "C.f"]);
+        // The faulty function is the task's own function: one step, no duplicate.
+        assert_eq!(leads[1].sequence.len(), 1);
+        assert_eq!(leads[1].cells[0].violation, "OF01xP02 breaks");
     }
 }

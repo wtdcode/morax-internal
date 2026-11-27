@@ -32,7 +32,7 @@ pub use matrix::{
 };
 pub use project::{FoundryLayout, ProjectManifest, ScopeContext};
 pub use reflection::{
-    StaticAssessment, StaticClass, StaticReflection, StaticReviews, StaticVerdict,
+    StaticAssessment, StaticClass, StaticPass, StaticReflection, StaticReviews, StaticVerdict,
 };
 pub use report::{CellStatus, CoverageCell, CoverageSummary, RunSummary};
 pub use store::{JsonStore, RunLayout};

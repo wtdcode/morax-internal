@@ -100,13 +100,16 @@ impl ReportRenderer {
             out.push_str("\n## Static reviews\n");
             for obligation in &matrix.obligations {
                 if let Some(review) = reviews.get(&obligation.cell) {
-                    out.push_str(&format!(
-                        "- {} — {:?}: {} ({})\n",
-                        review.cell,
-                        review.verdict.class,
-                        review.verdict.rationale,
-                        review.verdict.evidence
-                    ));
+                    for (pass, (verdict, _)) in review.passes().into_iter().enumerate() {
+                        out.push_str(&format!(
+                            "- {}{} — {:?}: {} ({})\n",
+                            review.cell,
+                            if pass == 0 { String::new() } else { format!(" (pass {})", pass + 1) },
+                            verdict.class,
+                            verdict.rationale,
+                            verdict.evidence
+                        ));
+                    }
                 } else {
                     out.push_str(&format!(
                         "- {} — pending: {}\n",

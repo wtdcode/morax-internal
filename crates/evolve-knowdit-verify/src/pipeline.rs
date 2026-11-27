@@ -90,6 +90,18 @@ pub struct VerifyArgs {
     /// Refuse a PoC agent's `conclude` until it has run forge once in that attempt.
     #[arg(long = "force-poc", default_value_t = false)]
     pub force_poc: bool,
+    /// Accept a PoC agent's `conclude` even when its last forge run never reached the sequence
+    /// (a compile failure or a setUp revert). By default such a conclusion is refused once.
+    #[arg(long = "verify-poc-allow-unreached-conclusion", default_value_t = false)]
+    pub poc_allow_unreached_conclusion: bool,
+    /// Review every obligation from source before the PoC stage and add, for every violation a
+    /// review confirms, a unit that reproduces that violation.
+    #[arg(long = "verify-static-leads", default_value_t = false)]
+    pub static_leads: bool,
+    /// Follow-up passes per cell of the static review after a pass that settled a violation
+    /// or an exclusion, each looking for a violation the earlier passes do not cover.
+    #[arg(long = "static-followups", default_value_t = 1)]
+    pub static_followups: usize,
     #[arg(long = "verify-debug-prefix", default_value = "verify")]
     pub verify_debug_prefix: String,
 }
@@ -114,6 +126,9 @@ pub struct VerifyConfig {
     pub task_filter: Vec<String>,
     pub skip_verdict: bool,
     pub force_poc: bool,
+    pub poc_allow_unreached_conclusion: bool,
+    pub static_leads: bool,
+    pub static_followups: usize,
     pub debug_prefix: String,
 }
 
@@ -150,6 +165,9 @@ impl VerifyArgs {
             task_filter: self.task_filter.clone(),
             skip_verdict: self.skip_verdict,
             force_poc: self.force_poc,
+            poc_allow_unreached_conclusion: self.poc_allow_unreached_conclusion,
+            static_leads: self.static_leads,
+            static_followups: self.static_followups,
             debug_prefix: self.verify_debug_prefix.clone(),
         }
     }
@@ -197,6 +215,7 @@ impl Verifier {
             attempts: config.poc_attempts,
             first_run_step: config.poc_first_run_step,
             force_poc: config.force_poc,
+            refuse_unreached_conclusion: !config.poc_allow_unreached_conclusion,
             output_tail_bytes: config.output_tail_bytes,
             list_test_files_max_depth: config.list_test_files_max_depth,
             pre_draft_reads: config.poc_pre_draft_reads,
@@ -249,7 +268,9 @@ impl Verifier {
             coverage: Duration::from_secs(forge.timeout_secs),
         };
         let runner = ForgeRunner::new(backend, layout.root.clone(), timeouts);
-        runner.preflight(&workspace.root).await?;
+        runner
+            .preflight(&workspace.root, &layout.forge_std_test_import())
+            .await?;
         Ok((workspace, runner))
     }
 
@@ -501,14 +522,17 @@ impl Verifier {
                     set.spawn(async move { verifier.verify_task(ctx, Some(slot)).await });
                 }
                 Some(joined) = set.join_next() => {
-                    match joined? {
-                        Ok(record) => {
+                    match joined {
+                        Ok(Ok(record)) => {
                             records.push(record);
                             if records.len() % 25 == 0 {
                                 tracing::info!("{} of {total} unit(s) verified", records.len());
                             }
                         }
-                        Err(e) => tracing::error!("verification task failed: {e:#}"),
+                        Ok(Err(e)) => tracing::error!("verification task failed: {e:#}"),
+                        // A panic inside one unit (e.g. a dependency on a pathological input)
+                        // leaves that unit unrecorded for a rerun instead of ending the run.
+                        Err(e) => tracing::error!("verification task panicked: {e}"),
                     }
                 }
                 else => break,

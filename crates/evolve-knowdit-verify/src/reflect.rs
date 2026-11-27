@@ -9,7 +9,7 @@ use evolve_knowdit_agent::{RunBudget, RunEnd, RunRequest};
 use evolve_knowdit_project::ProjectTools;
 use evolve_knowdit_types::{
     CellRef, CoverageMatrix, JsonStore, Obligation, Property, ScopeContext, StaticAssessment,
-    StaticClass, StaticReflection, StaticReviews, StaticVerdict, Subject,
+    StaticClass, StaticPass, StaticReflection, StaticReviews, StaticVerdict, Subject,
 };
 use llmy::agent::{LLMYError, tool::Tool};
 use llmy::client::client::LLM;
@@ -109,6 +109,8 @@ struct ReviewJob {
     prompt: String,
     digest: String,
     path: PathBuf,
+    /// The passes a resumed review already completed; its remaining follow-ups run on top.
+    existing: Option<StaticReflection>,
 }
 
 impl ReviewJob {
@@ -139,6 +141,7 @@ impl ReviewJob {
         hash.update(source_digest);
         hash.update(ReflectionPrompt::verdict(scope).as_bytes());
         hash.update(ReflectionPrompt::severity().as_bytes());
+        hash.update(ReflectionPrompt::followup("", "").as_bytes());
         hash.update(prompt.as_bytes());
         // Matrix ids come from model submissions. Keep the filename independent of their syntax.
         let filename = format!("{:x}.json", Sha256::digest(serde_json::to_vec(cell)?));
@@ -147,6 +150,7 @@ impl ReviewJob {
             prompt,
             digest: format!("{:x}", hash.finalize()),
             path: store.layout.reflections_dir.join(filename),
+            existing: None,
         })
     }
 
@@ -157,15 +161,17 @@ impl ReviewJob {
         if record.cell != self.cell || record.input_digest != self.digest {
             return Ok(None);
         }
-        record.verdict.validate()?;
-        if (record.verdict.class == StaticClass::ValidFinding) != record.assessment.is_some() {
-            return Err(eyre!(
-                "{}: inconsistent saved verdict and assessment",
-                self.cell
-            ));
-        }
-        if let Some(assessment) = &record.assessment {
-            assessment.validate()?;
+        for (verdict, assessment) in record.passes() {
+            verdict.validate()?;
+            if (verdict.class == StaticClass::ValidFinding) != assessment.is_some() {
+                return Err(eyre!(
+                    "{}: inconsistent saved verdict and assessment",
+                    self.cell
+                ));
+            }
+            if let Some(assessment) = assessment {
+                assessment.validate()?;
+            }
         }
         Ok(Some(record))
     }
@@ -179,6 +185,9 @@ pub struct StaticReflector {
     pub budget: RunBudget,
     pub retries: usize,
     pub concurrency: usize,
+    /// Further passes per cell after one that settled a violation or an exclusion, each
+    /// looking for a violation the earlier passes do not cover.
+    pub followups: usize,
 }
 
 impl StaticReflector {
@@ -225,42 +234,65 @@ impl StaticReflector {
         Err(eyre!("{cell}: no accepted {} submission", T::NAME))
     }
 
-    async fn review(&self, job: ReviewJob) -> Result<StaticReflection> {
+    /// One pass: the verdict, then the assessment when it confirms a violation.
+    async fn pass(&self, cell: &CellRef, user: &str) -> Result<StaticPass> {
         let verdict = self
-            .grade::<StaticVerdict>(
-                &job.cell,
-                &ReflectionPrompt::verdict(&self.scope),
-                &job.prompt,
-            )
+            .grade::<StaticVerdict>(cell, &ReflectionPrompt::verdict(&self.scope), user)
             .await?;
         let assessment = if verdict.class == StaticClass::ValidFinding {
             let user = format!(
-                "{}\n\nAccepted static verdict:\n{}",
-                job.prompt,
+                "{user}\n\nAccepted static verdict:\n{}",
                 serde_json::to_string_pretty(&verdict)?
             );
             Some(
-                self.grade(&job.cell, &ReflectionPrompt::severity(), &user)
+                self.grade(cell, &ReflectionPrompt::severity(), &user)
                     .await?,
             )
         } else {
             None
         };
-        let record = StaticReflection {
-            cell: job.cell,
-            input_digest: job.digest,
+        Ok(StaticPass {
             verdict,
             assessment,
+        })
+    }
+
+    /// Runs the passes the cell still needs, saving the record after each so an interrupted
+    /// review resumes from its last completed pass.
+    async fn review(&self, job: ReviewJob) -> Result<StaticReflection> {
+        let mut record = match job.existing {
+            Some(record) => record,
+            None => {
+                let first = self.pass(&job.cell, &job.prompt).await?;
+                let record = StaticReflection {
+                    cell: job.cell.clone(),
+                    input_digest: job.digest.clone(),
+                    verdict: first.verdict,
+                    assessment: first.assessment,
+                    followups: Vec::new(),
+                };
+                self.store.write(&job.path, &record).await?;
+                record
+            }
         };
-        self.store.write(&job.path, &record).await?;
+        while !record.is_complete(self.followups) {
+            let user =
+                ReflectionPrompt::followup(&job.prompt, &ReflectionPrompt::settled(&record));
+            let next = self.pass(&job.cell, &user).await?;
+            record.followups.push(next);
+            self.store.write(&job.path, &record).await?;
+        }
         Ok(record)
     }
 
+    /// Saved reviews with all `followups` passes, and the jobs of every other obligation: a
+    /// partial review resumes from its saved passes.
     async fn saved_and_pending(
         tools: &ProjectTools,
         scope: &ScopeContext,
         store: &JsonStore,
         matrix: &CoverageMatrix,
+        followups: usize,
     ) -> Result<(StaticReviews, Vec<ReviewJob>)> {
         let files: BTreeSet<_> = tools
             .index
@@ -282,30 +314,36 @@ impl StaticReflector {
         let mut records = BTreeMap::new();
         let mut pending = Vec::new();
         for obligation in &matrix.obligations {
-            let job = ReviewJob::new(matrix, obligation, scope, store, &source)?;
-            if let Some(record) = job.saved(store).await? {
-                records.insert(record.cell.clone(), record);
-            } else {
-                pending.push(job);
+            let mut job = ReviewJob::new(matrix, obligation, scope, store, &source)?;
+            match job.saved(store).await? {
+                Some(record) if record.is_complete(followups) => {
+                    records.insert(record.cell.clone(), record);
+                }
+                saved => {
+                    job.existing = saved;
+                    pending.push(job);
+                }
             }
         }
         Ok((records, pending))
     }
 
-    /// Missing or stale reviews stay pending when re-rendering a report.
+    /// Missing or stale reviews stay pending when re-rendering a report; a saved review counts
+    /// with the passes it has.
     pub async fn load(
         tools: &ProjectTools,
         scope: &ScopeContext,
         store: &JsonStore,
         matrix: &CoverageMatrix,
     ) -> Result<StaticReviews> {
-        let (records, _) = Self::saved_and_pending(tools, scope, store, matrix).await?;
+        let (records, _) = Self::saved_and_pending(tools, scope, store, matrix, 0).await?;
         Ok(records)
     }
 
     pub async fn run(self: Arc<Self>, matrix: &CoverageMatrix) -> Result<StaticReviews> {
         let (mut records, pending) =
-            Self::saved_and_pending(&self.tools, &self.scope, &self.store, matrix).await?;
+            Self::saved_and_pending(&self.tools, &self.scope, &self.store, matrix, self.followups)
+                .await?;
         let mut pending = pending.into_iter();
         let mut jobs = JoinSet::new();
         let mut failures = Vec::new();
@@ -380,12 +418,14 @@ mod tests {
             digest: "current".into(),
             prompt: String::new(),
             path: root.join("review.json"),
+            existing: None,
         };
         let mut record = StaticReflection {
             cell,
             input_digest: "old".into(),
             verdict: verdict(StaticClass::IncompleteSpecification),
             assessment: None,
+            followups: Vec::new(),
         };
         store.write(&job.path, &record).await?;
         assert!(job.saved(&store).await?.is_none());

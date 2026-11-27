@@ -1,5 +1,5 @@
 use evolve_knowdit_types::{
-    EvidenceKind, Finding, StaticClass, StaticReviews, VerdictClass, VerificationRecord,
+    EvidenceKind, Finding, StaticReviews, VerdictClass, VerificationRecord,
 };
 
 /// Extracts findings from the records whose verdict is `ValidFinding`.
@@ -54,26 +54,28 @@ impl FindingCollector {
     pub fn from_static(reviews: &StaticReviews) -> Vec<Finding> {
         let mut findings = Vec::new();
         for review in reviews.values() {
-            let Some(assessment) = &review.assessment else {
-                continue;
-            };
-            if review.verdict.class != StaticClass::ValidFinding {
-                continue;
+            // A cell's later violations take the cell key with their rank, so every finding
+            // keeps a distinct key.
+            for (rank, (verdict, assessment)) in review.findings().into_iter().enumerate() {
+                findings.push(Finding {
+                    id: format!("F-{:03}", findings.len() + 1),
+                    evidence_kind: EvidenceKind::StaticSource,
+                    task_key: if rank == 0 {
+                        review.cell.key()
+                    } else {
+                        format!("{}-V{}", review.cell.key(), rank + 1)
+                    },
+                    cells: vec![review.cell.clone()],
+                    draft: assessment.finding.clone(),
+                    verdict_rationale: format!(
+                        "{}\n\nSeverity: {}",
+                        verdict.rationale, assessment.severity_reason
+                    ),
+                    harness_path: None,
+                    evidence_tail: verdict.evidence.clone(),
+                    updated_claim: None,
+                });
             }
-            findings.push(Finding {
-                id: format!("F-{:03}", findings.len() + 1),
-                evidence_kind: EvidenceKind::StaticSource,
-                task_key: review.cell.key(),
-                cells: vec![review.cell.clone()],
-                draft: assessment.finding.clone(),
-                verdict_rationale: format!(
-                    "{}\n\nSeverity: {}",
-                    review.verdict.rationale, assessment.severity_reason
-                ),
-                harness_path: None,
-                evidence_tail: review.verdict.evidence.clone(),
-                updated_claim: None,
-            });
         }
         findings
     }

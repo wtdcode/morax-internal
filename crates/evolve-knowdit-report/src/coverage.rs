@@ -34,7 +34,7 @@ impl CoverageBuilder {
                 let (status, task_keys, finding_ids) = if !obligations.contains_key(&cell) {
                     (CellStatus::Excluded, vec![], vec![])
                 } else if let Some(reviews) = reviews {
-                    let status = match reviews.get(&cell).map(|review| review.verdict.class) {
+                    let status = match reviews.get(&cell).map(|review| review.class()) {
                         None => CellStatus::Pending,
                         Some(StaticClass::IncompleteSpecification) => CellStatus::Inconclusive,
                         Some(StaticClass::ExpectedViolation | StaticClass::OutOfScope) => {

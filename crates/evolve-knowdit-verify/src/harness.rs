@@ -223,6 +223,10 @@ pub struct AttemptHandle {
     pub done: Arc<AtomicBool>,
     /// Raised by the first forge run; the run loop's progress checkpoint reads it.
     pub ran_forge: Arc<AtomicBool>,
+    /// Whether the last forge run got past compilation and setUp into the test function.
+    pub last_run_reached: Arc<AtomicBool>,
+    /// Raised once a conclusion was refused because the last run never reached the sequence.
+    pub unreached_refused: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for AttemptHandle {
@@ -430,6 +434,12 @@ impl RunForgeTool {
             stderr_tail: OutputExcerpt::tail(&out.stderr, 6_000),
         };
         let rendered = summary.render();
+        let reached = !out.timed_out
+            && out.exit_code >= 0
+            && !summary.compile_failed
+            && !summary.setup_failed
+            && summary.tests_seen > 0;
+        self.attempt.last_run_reached.store(reached, Ordering::SeqCst);
         self.attempt.record_run(digest, rendered.clone());
         self.budget.mark_forge_result();
         let mut sections = Vec::new();
@@ -493,6 +503,9 @@ pub struct ConcludeTool {
     pub attempt: AttemptHandle,
     /// Refuse the conclusion until the attempt has run forge once.
     pub force_poc: bool,
+    /// Refuse the conclusion once while the last forge run never reached the test function:
+    /// such a run says nothing about the claim.
+    pub refuse_unreached: bool,
 }
 
 impl ConcludeTool {
@@ -504,6 +517,13 @@ impl ConcludeTool {
         }
         if self.force_poc && !self.attempt.ran_forge.load(Ordering::SeqCst) {
             return Ok("rejected: this attempt has not run forge yet. Write the harness with `write_harness_file` and run it with `run_forge` first; conclude only from what a run shows.".to_string());
+        }
+        if self.refuse_unreached
+            && self.attempt.ran_forge.load(Ordering::SeqCst)
+            && !self.attempt.last_run_reached.load(Ordering::SeqCst)
+            && !self.attempt.unreached_refused.swap(true, Ordering::SeqCst)
+        {
+            return Ok("rejected: your last forge run never reached the test function (it failed to compile or setUp reverted), so it shows nothing about the claim. When setUp reverts inside an inherited fixture or a project test helper (a call to a hard-coded deployed address, a fork the local EVM does not have, a helper that needs state you did not build), stop inheriting it: deploy and initialise the contracts the task needs yourself in your own setUp, run forge again and judge the claim from a run that executes the sequence. If you call `conclude` again, it is recorded.".to_string());
         }
         self.attempt.record_conclusion(args.reason);
         Ok("recorded: the attempt ends as not demonstrated".to_string())
@@ -642,6 +662,7 @@ mod tests {
         let tool = ConcludeTool {
             attempt: attempt.clone(),
             force_poc: true,
+            refuse_unreached: false,
         };
         let reason =
             "the onlyOwner modifier on Vault.sweep (src/Vault.sol:42) stops every other caller"
@@ -655,6 +676,31 @@ mod tests {
         assert!(answer.starts_with("rejected"), "{answer}");
         assert!(!attempt.done.load(Ordering::SeqCst));
         attempt.ran_forge.store(true, Ordering::SeqCst);
+        let answer = tool.invoke(ConcludeArgs { reason }).await.expect("invoke");
+        assert!(answer.starts_with("recorded"), "{answer}");
+        assert!(attempt.done.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_conclusion_after_a_run_that_never_reached_the_test_is_refused_once() {
+        let attempt = AttemptHandle::default();
+        let tool = ConcludeTool {
+            attempt: attempt.clone(),
+            force_poc: false,
+            refuse_unreached: true,
+        };
+        let reason =
+            "the onlyOwner modifier on Vault.sweep (src/Vault.sol:42) stops every other caller"
+                .to_string();
+        attempt.ran_forge.store(true, Ordering::SeqCst);
+        let answer = tool
+            .invoke(ConcludeArgs {
+                reason: reason.clone(),
+            })
+            .await
+            .expect("invoke");
+        assert!(answer.starts_with("rejected"), "{answer}");
+        assert!(!attempt.done.load(Ordering::SeqCst));
         let answer = tool.invoke(ConcludeArgs { reason }).await.expect("invoke");
         assert!(answer.starts_with("recorded"), "{answer}");
         assert!(attempt.done.load(Ordering::SeqCst));

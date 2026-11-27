@@ -40,6 +40,8 @@ pub struct PocRunner {
     pub first_run_step: usize,
     /// `conclude` is refused until the attempt has run forge once.
     pub force_poc: bool,
+    /// `conclude` is refused once while the last forge run never reached the sequence.
+    pub refuse_unreached_conclusion: bool,
     pub output_tail_bytes: usize,
     pub list_test_files_max_depth: usize,
     /// Project inspection calls allowed before the first harness, then between forge runs
@@ -177,6 +179,7 @@ impl PocRunner {
             tools.add_tool(ConcludeTool {
                 attempt: attempt.clone(),
                 force_poc: self.force_poc,
+                refuse_unreached: self.refuse_unreached_conclusion,
             });
             tools.add_tool(UpdateClaimTool {
                 attempt: attempt.clone(),

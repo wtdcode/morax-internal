@@ -585,7 +585,8 @@ impl ForgeRunner {
     }
 
     /// Smoke-test the forge environment with a trivial harness that
-    /// just `emit log_string("ok")` after `import "forge-std/Test.sol"`.
+    /// just `emit log_string("ok")` after importing forge-std's `Test.sol`
+    /// by `test_import` (`forge-std/Test.sol` under the usual remapping).
     /// On success, the project's Foundry environment (foundry.toml,
     /// remappings, forge-std availability, solc version, docker
     /// bind-mounts) is wired up well enough for the LLM-driven fuzz
@@ -600,19 +601,21 @@ impl ForgeRunner {
     /// (or equal to) [`Self::work_dir`] so docker bind-mounts and
     /// `--match-path` agree. Same `forge_test_runs=1` flag — this
     /// isn't a fuzz, just a discoverability + compile check.
-    pub async fn preflight(&self, harness_dir: &Path) -> Result<()> {
+    pub async fn preflight(&self, harness_dir: &Path, test_import: &str) -> Result<()> {
         const PREFLIGHT_DIR_PREFIX: &str = "_knowdit_preflight";
-        const PREFLIGHT_HARNESS: &str = r#"// SPDX-License-Identifier: UNLICENSED
+        let preflight_harness = format!(
+            r#"// SPDX-License-Identifier: UNLICENSED
 pragma solidity ^0.8.0;
 
-import "forge-std/Test.sol";
+import "{test_import}";
 
-contract KnowditPreflight is Test {
-    function test_knowdit_preflight() public {
+contract KnowditPreflight is Test {{
+    function test_knowdit_preflight() public {{
         emit log_string("knowdit preflight: ok");
-    }
-}
-"#;
+    }}
+}}
+"#
+        );
 
         let preflight_id = PREFLIGHT_COUNTER.fetch_add(1, Ordering::Relaxed);
         let preflight_dir = harness_dir.join(format!(
@@ -630,7 +633,7 @@ contract KnowditPreflight is Test {
                 )
             })?;
         let test_path = preflight_dir.join("KnowditPreflight.t.sol");
-        tokio::fs::write(&test_path, PREFLIGHT_HARNESS)
+        tokio::fs::write(&test_path, preflight_harness)
             .await
             .wrap_err_with(|| format!("preflight: failed to write {}", test_path.display()))?;
 
@@ -677,7 +680,7 @@ contract KnowditPreflight is Test {
 
         Err(eyre!(
             "preflight: forge environment is broken — the trivial smoke test \
-             `import \"forge-std/Test.sol\"; emit log_string(\"ok\")` did NOT pass. \
+             `import \"{test_import}\"; emit log_string(\"ok\")` did NOT pass. \
              Common causes: forge-std missing under lib/, foundry.toml absent or \
              pinning a solc version no installed solc satisfies, --match-path \
              resolving outside the project, or docker bind-mount misconfigured. \

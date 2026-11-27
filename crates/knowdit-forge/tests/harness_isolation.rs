@@ -150,7 +150,7 @@ async fn check(src: &str, legacy: bool) {
         write(root.join(name).join("Bad.sol"), "contract Test_-19 {}");
     }
     write(root.join("stray.sol"), "contract Test_-19 {}");
-    runner.preflight(&root).await.unwrap();
+    runner.preflight(&root, "forge-std/Test.sol").await.unwrap();
     tokio::join!(
         run(&a_runner, RunKind::Test, "GoodA"),
         run(&b_runner, RunKind::Test, "GoodB")

@@ -66,7 +66,10 @@ async fn an_attempt_runs_only_its_own_harness_and_releases_its_build() {
             coverage: Duration::from_secs(120),
         },
     );
-    runner.preflight(&workspace.root).await.expect("preflight");
+    runner
+        .preflight(&workspace.root, &layout.forge_std_test_import())
+        .await
+        .expect("preflight");
 
     // A sibling reproduction that does not compile.
     write(

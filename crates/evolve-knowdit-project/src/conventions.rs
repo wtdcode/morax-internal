@@ -25,6 +25,8 @@ pub struct ProjectConventions {
     pub sample_test_header: String,
     pub via_ir: bool,
     pub solc: Option<String>,
+    /// The path forge-std's `Test.sol` is imported by under the project's remappings.
+    pub forge_std_test: String,
     /// Every Solidity file under the test directory, generated harnesses and vendored or build
     /// trees excluded: the candidates for a preloaded fixture.
     pub test_files: Vec<PathBuf>,
@@ -65,7 +67,17 @@ impl ProjectConventions {
             sample_test_header,
             via_ir: layout.via_ir,
             solc: layout.solc.clone(),
+            forge_std_test: layout.forge_std_test_import(),
             test_files: tests,
+        }
+    }
+
+    /// The import path of forge-std's `Test.sol`, `forge-std/Test.sol` when none was resolved.
+    pub fn test_import(&self) -> &str {
+        if self.forge_std_test.is_empty() {
+            "forge-std/Test.sol"
+        } else {
+            &self.forge_std_test
         }
     }
 
