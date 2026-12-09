@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use evolve_knowdit_types::{
-    BoundInput, ConsumedInput, FunctionRef, MatrixDraft, PropertySet, ScenarioSet, SubjectRow,
+    BoundInput, ConsumedInput, FunctionRef, MatrixDraft, PropertySet, ScenarioRound, SubjectRow,
     TaskCell, VerificationTask,
 };
 use llmy::agent::LLMYError;
@@ -170,33 +170,33 @@ impl Tool for SubmitTaskTool {
     }
 }
 
-/// Stage 4: the scenarios of one task, the reproductions the dynamic stage runs.
+/// Stage 4: one round of a task's scenarios, the reproductions the dynamic stage runs.
 #[derive(Debug, Clone)]
 pub struct SubmitUnitsTool {
     pub validator: UnitsValidator,
     pub doubts: DoubtLedger,
     pub accepted: Arc<AtomicBool>,
-    pub value: Arc<Mutex<Option<ScenarioSet>>>,
+    pub value: Arc<Mutex<Option<ScenarioRound>>>,
     /// Raised on the first call, accepted or not: the agent's progress flag for the step
     /// checkpoint.
     pub attempted: Arc<AtomicBool>,
 }
 
 impl Tool for SubmitUnitsTool {
-    type ARGUMENTS = ScenarioSet;
+    type ARGUMENTS = ScenarioRound;
     const NAME: &str = "submit_units";
     const DESCRIPTION: Option<&str> = Some(
-        "Submit this task's scenarios: each one distinct reproduction test with the open inputs it moves (copied exactly) and how, the calls from the first one the caller sends, and the post-state that shows the cell's promise failing. Every open input is moved by at least one scenario. The user message shows the exact payload shape. The set is validated; a rejected submission returns the problems to fix, an accepted one ends the run.",
+        "Submit this round's scenarios: each one route to the cell's violation, with the open inputs it drives to an abnormal value (`drivers`), the open inputs it sets (`moves`, copied exactly, each with how), the calls from the first one the caller sends, and the post-state that shows the cell's promise failing. `dismissed` rules out open inputs no value of which can break the promise, each with why; `done` says no route is left that the scenarios so far do not take. The user message shows the exact payload shape. The round is validated; a rejected submission returns the problems to fix, an accepted one ends the round.",
     );
 
-    async fn invoke(&self, mut set: ScenarioSet) -> Result<String, LLMYError> {
+    async fn invoke(&self, mut round: ScenarioRound) -> Result<String, LLMYError> {
         self.attempted.store(true, Ordering::SeqCst);
-        set.strip_control_characters();
-        if let Some(rejection) = self.doubts.answer(Self::NAME, self.validator.validate(&set)) {
+        round.strip_control_characters();
+        if let Some(rejection) = self.doubts.answer(Self::NAME, self.validator.validate(&round)) {
             return Ok(rejection);
         }
-        let count = set.scenarios.len();
-        *self.value.lock().unwrap_or_else(|p| p.into_inner()) = Some(set);
+        let count = round.scenarios.len();
+        *self.value.lock().unwrap_or_else(|p| p.into_inner()) = Some(round);
         self.accepted.store(true, Ordering::SeqCst);
         Ok(format!("accepted: {count} scenario(s)"))
     }

@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use evolve_knowdit_project::{CodeIndex, ExtentFunction};
 use evolve_knowdit_types::{
-    CellRef, Dimension, MatrixDraft, Property, ScenarioSet, Subject, SubjectRow,
+    CellRef, Dimension, MatrixDraft, Property, ScenarioRound, ScenarioSet, Subject, SubjectRow,
     VerificationTask,
 };
 
@@ -261,10 +261,13 @@ impl TaskValidator {
     }
 }
 
-/// Checks the scenarios one task's unit agent submits: at most `max_scenarios`; every move an
-/// open input of the task, copied exactly; every call of a sequence a project function (one
-/// outside the listing handed to the agent is questioned once); every open input moved by at
-/// least one scenario.
+/// Checks one round of scenarios a task's unit agent submits. Each scenario names the open
+/// inputs it drives (at most `max_drivers`, each among its moves) and moves only what its
+/// route sets (at most `max_moves_percent` of the open inputs, never fewer than
+/// `min_moves_cap`); no two scenarios of the task drive the same inputs; every move, driver
+/// and dismissal is an open input copied exactly; every call is a project function (one
+/// outside the listing is questioned once). The round that ends the search (`done`, the last
+/// round, or the one that fills `max_total`) leaves every open input driven or dismissed.
 #[derive(Debug, Clone)]
 pub struct UnitsValidator {
     pub task: VerificationTask,
@@ -272,26 +275,121 @@ pub struct UnitsValidator {
     pub functions: Vec<ExtentFunction>,
     /// Every `(contract, function)` the project exposes, declared or inherited.
     pub exposed: BTreeSet<(String, String)>,
+    /// What the earlier rounds accepted.
+    pub prior: ScenarioSet,
+    /// Most scenarios in one round, and in all rounds together.
     pub max_scenarios: usize,
+    pub max_total: usize,
+    pub max_drivers: usize,
+    pub max_moves_percent: usize,
+    pub min_moves_cap: usize,
+    /// Rounds that run before `done` may end the search.
+    pub min_rounds: usize,
+    /// Most open inputs dismissed over all rounds, as a percentage of the open inputs.
+    pub max_dismissed_percent: usize,
+    /// Rounds the agent still gets, this one included.
+    pub rounds_left: usize,
 }
 
 impl UnitsValidator {
-    pub fn validate(&self, set: &ScenarioSet) -> Problems {
+    /// Most moves one scenario may list.
+    pub fn moves_cap(&self) -> usize {
+        let open = self.task.open_inputs().len();
+        (open * self.max_moves_percent / 100)
+            .max(self.min_moves_cap)
+            .max(self.drivers_cap())
+    }
+
+    /// Most drivers one scenario may name: `max_drivers`, raised when the inputs still
+    /// uncovered, less the dismissals left, outnumber what the scenarios the task may still
+    /// add could drive at that rate.
+    pub fn drivers_cap(&self) -> usize {
+        let to_drive = self
+            .prior
+            .uncovered(&self.task)
+            .len()
+            .saturating_sub(self.dismissals_left());
+        let slots = self
+            .max_total
+            .saturating_sub(self.prior.scenarios.len())
+            .min(self.max_scenarios.saturating_mul(self.rounds_left.max(1)))
+            .max(1);
+        self.max_drivers.max(to_drive.div_ceil(slots))
+    }
+
+    /// Dismissals the task may still make.
+    pub fn dismissals_left(&self) -> usize {
+        self.dismissal_cap()
+            .saturating_sub(self.prior.dismissed.len())
+    }
+
+    /// Whether this round is the last one the agent gets.
+    pub fn last_round(&self) -> bool {
+        self.rounds_left <= 1
+    }
+
+    /// Most open inputs the task may dismiss over all rounds.
+    pub fn dismissal_cap(&self) -> usize {
+        self.task.open_inputs().len() * self.max_dismissed_percent / 100
+    }
+
+    /// Whether `done` may end the search in this round.
+    pub fn may_finish(&self) -> bool {
+        self.prior.rounds + 1 >= self.min_rounds
+    }
+
+    /// Whether an accepted `round` ends the search.
+    pub fn ends_search(&self, round: &ScenarioRound) -> bool {
+        (round.done && self.may_finish())
+            || self.last_round()
+            || self.prior.scenarios.len() + round.scenarios.len() >= self.max_total
+    }
+
+    /// Whether a dismissal reason points at code: a `file.sol:line` location.
+    fn cites_code(reason: &str) -> bool {
+        reason.match_indices(".sol:").any(|(i, m)| {
+            reason[i + m.len()..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit())
+        })
+    }
+
+    pub fn validate(&self, round: &ScenarioRound) -> Problems {
         let mut errors = Vec::new();
         let mut doubts = Vec::new();
         let open: BTreeSet<&str> = self.task.open_inputs().iter().map(|c| c.input.trim()).collect();
-        if set.scenarios.is_empty() {
-            errors.push("`scenarios` is empty: write the reproductions of this task".to_string());
+        let first = self.prior.rounds == 0;
+        if round.scenarios.is_empty() && (first || !round.done) {
+            errors.push(if first {
+                "`scenarios` is empty: write the routes of this task".to_string()
+            } else {
+                "`scenarios` is empty and `done` is false: write a route the earlier scenarios do not take, or set `done` when none is left".to_string()
+            });
         }
-        if set.scenarios.len() > self.max_scenarios {
+        if round.scenarios.len() > self.max_scenarios {
             errors.push(format!(
-                "{} scenarios, at most {}: two scenarios that build the same test are one",
-                set.scenarios.len(),
+                "{} scenarios, at most {} in one round: two scenarios with the same route are one",
+                round.scenarios.len(),
                 self.max_scenarios
             ));
         }
-        let mut moved: BTreeSet<&str> = BTreeSet::new();
-        for (i, scenario) in set.scenarios.iter().enumerate() {
+        let room = self.max_total.saturating_sub(self.prior.scenarios.len());
+        if round.scenarios.len() > room {
+            errors.push(format!(
+                "{} scenarios, but the task has room for {room} more (at most {} in all): keep the routes most likely to break the promise",
+                round.scenarios.len(),
+                self.max_total
+            ));
+        }
+        let cap = self.moves_cap();
+        let mut routes: Vec<(BTreeSet<&str>, String)> = self
+            .prior
+            .scenarios
+            .iter()
+            .map(|s| (s.drivers.iter().map(|d| d.trim()).collect(), s.title.clone()))
+            .collect();
+        for (i, scenario) in round.scenarios.iter().enumerate() {
             let n = i + 1;
             if scenario.title.trim().is_empty() {
                 errors.push(format!("scenario {n} has no `title`"));
@@ -300,7 +398,14 @@ impl UnitsValidator {
                 errors.push(format!("scenario {n} has no `observe`: the post-state that shows the cell's promise failing"));
             }
             if scenario.moves.is_empty() {
-                errors.push(format!("scenario {n} moves nothing: name the open inputs it moves"));
+                errors.push(format!("scenario {n} moves nothing: name the open inputs it sets"));
+            }
+            if scenario.moves.len() > cap {
+                errors.push(format!(
+                    "scenario {n} moves {} of the {} open inputs, at most {cap}: list only what its route sets on purpose, its drivers and what they need alongside; every other input keeps the ordinary value the setup gives it. A scenario that sets everything is several routes: split it by driver",
+                    scenario.moves.len(),
+                    open.len()
+                ));
             }
             let mut own: BTreeSet<&str> = BTreeSet::new();
             for m in &scenario.moves {
@@ -318,8 +423,39 @@ impl UnitsValidator {
                 if m.how.trim().is_empty() {
                     errors.push(format!("scenario {n}: `how` of `{}` is empty", m.input));
                 }
-                moved.insert(input);
             }
+            let drivers: BTreeSet<&str> = scenario.drivers.iter().map(|d| d.trim()).collect();
+            if drivers.is_empty() {
+                errors.push(format!(
+                    "scenario {n} has no `drivers`: name the open input(s) whose abnormal value its route relies on"
+                ));
+            }
+            if drivers.len() > self.drivers_cap() {
+                errors.push(format!(
+                    "scenario {n} drives {} inputs, at most {}: a route relies on the few inputs it pushes out of their ordinary range; the others are setup it lists among `moves`",
+                    drivers.len(),
+                    self.drivers_cap()
+                ));
+            }
+            for d in &drivers {
+                if !open.contains(d) {
+                    errors.push(format!(
+                        "scenario {n} drives `{d}`, which is not an open input of the task; copy an entry of the open inputs exactly"
+                    ));
+                } else if !own.contains(d) {
+                    errors.push(format!(
+                        "scenario {n} drives `{d}` but does not move it: add it to `moves` with the abnormal value it takes"
+                    ));
+                }
+            }
+            if !drivers.is_empty()
+                && let Some((_, title)) = routes.iter().find(|(r, _)| *r == drivers)
+            {
+                errors.push(format!(
+                    "scenario {n} drives the same inputs as the earlier scenario \"{title}\": changing only the setup before the same drivers is the same route. Drive a different input, or a combination none drives; if the mechanism truly differs, add the input that makes it differ to its drivers"
+                ));
+            }
+            routes.push((drivers, scenario.title.clone()));
             if scenario.sequence.is_empty() {
                 errors.push(format!("scenario {n} has no `sequence`: the calls that reach the post-state"));
             }
@@ -347,13 +483,62 @@ impl UnitsValidator {
                 }
             }
         }
-        let unmoved: Vec<&str> = open.difference(&moved).copied().collect();
-        if !unmoved.is_empty() {
+        if round.done && !self.may_finish() {
             errors.push(format!(
-                "{} open input(s) no scenario moves: {}; every open input is moved by at least one scenario",
-                unmoved.len(),
-                unmoved.iter().map(|i| format!("`{i}`")).collect::<Vec<_>>().join(", ")
+                "`done` is true in round {}, but the search runs at least {} rounds: a later round is shown these routes and looks for the ones they miss. Set `done` false",
+                self.prior.rounds + 1,
+                self.min_rounds
             ));
+        }
+        let dismissed = self.prior.dismissed.len() + round.dismissed.len();
+        let dismissal_cap = self.dismissal_cap();
+        if dismissed > dismissal_cap {
+            errors.push(format!(
+                "{dismissed} open inputs dismissed over all rounds, at most {dismissal_cap} of the {}: an input is dismissed only when a check fixes every value it can take. Make the others drivers: what does the function do when this input is zero, the maximum, stale, foreign, or moved between two calls?",
+                open.len()
+            ));
+        }
+        let driven: BTreeSet<&str> = routes.iter().flat_map(|(r, _)| r.iter().copied()).collect();
+        for d in &round.dismissed {
+            let input = d.input.trim();
+            if !open.contains(input) {
+                errors.push(format!(
+                    "`dismissed` names `{}`, which is not an open input of the task; copy an entry of the open inputs exactly",
+                    d.input
+                ));
+            } else if driven.contains(input) {
+                errors.push(format!(
+                    "`dismissed` names `{}`, which a scenario drives; keep one of the two",
+                    d.input
+                ));
+            }
+            if d.reason.trim().is_empty() {
+                errors.push(format!(
+                    "`dismissed` gives no reason for `{}`: name the check that fixes every value it can take",
+                    d.input
+                ));
+            } else if !Self::cites_code(&d.reason) {
+                errors.push(format!(
+                    "`dismissed` reason for `{}` cites no code: name the check that fixes every value it can take, with its location (`Contract.function`, file:line). That ordinary values keep the promise is no reason: the routes are about the values that are not ordinary",
+                    d.input
+                ));
+            }
+        }
+        if self.ends_search(round) {
+            let mut after = self.prior.clone();
+            after.absorb(round.clone());
+            let left: Vec<String> = after
+                .uncovered(&self.task)
+                .iter()
+                .map(|c| format!("`{}`", c.input))
+                .collect();
+            if !left.is_empty() {
+                errors.push(format!(
+                    "{} open input(s) neither drive a scenario nor are dismissed: {}. This submission ends the search, so make each the driver of a route, or dismiss it with the reason no value of it can break the promise",
+                    left.len(),
+                    left.join(", ")
+                ));
+            }
         }
         Problems { errors, doubts }
     }
@@ -365,8 +550,8 @@ mod tests {
     use super::*;
     use evolve_knowdit_project::ExtentRelation;
     use evolve_knowdit_types::{
-        BoundInput, CallStep, ConsumedInput, FunctionRef, InputKind, Scenario, ScenarioMove,
-        TaskCell,
+        BoundInput, CallStep, ConsumedInput, DismissedInput, FunctionRef, InputKind, Scenario,
+        ScenarioMove, TaskCell,
     };
 
     fn validator() -> UnitsValidator {
@@ -413,14 +598,23 @@ mod tests {
                 .iter()
                 .map(|(c, f)| (c.to_string(), f.to_string()))
                 .collect(),
+            prior: ScenarioSet::default(),
             max_scenarios: 2,
+            max_total: 3,
+            max_drivers: 1,
+            max_moves_percent: 50,
+            min_moves_cap: 1,
+            min_rounds: 2,
+            max_dismissed_percent: 50,
+            rounds_left: 3,
         }
     }
 
-    fn scenario(inputs: &[&str], function: &str) -> Scenario {
+    fn scenario(drivers: &[&str], moves: &[&str], function: &str) -> Scenario {
         Scenario {
-            title: "s".to_string(),
-            moves: inputs
+            title: format!("drive {}", drivers.join("+")),
+            drivers: drivers.iter().map(|d| d.to_string()).collect(),
+            moves: moves
                 .iter()
                 .map(|i| ScenarioMove {
                     input: i.to_string(),
@@ -437,39 +631,120 @@ mod tests {
         }
     }
 
+    fn round(scenarios: Vec<Scenario>) -> ScenarioRound {
+        ScenarioRound {
+            scenarios,
+            ..ScenarioRound::default()
+        }
+    }
+
     #[test]
-    fn scenarios_must_move_every_open_input_and_only_open_inputs_through_project_calls() {
+    fn a_route_drives_few_open_inputs_and_moves_only_what_it_sets() {
         let v = validator();
-        let ok = ScenarioSet {
-            scenarios: vec![scenario(&["receiver", "owner"], "withdraw")],
-        };
-        let found = v.validate(&ok);
-        assert!(found.errors.is_empty() && found.doubts.is_empty(), "{found:?}");
-        let unmoved = ScenarioSet {
-            scenarios: vec![scenario(&["receiver"], "withdraw")],
-        };
-        assert!(v.validate(&unmoved).errors.iter().any(|e| e.contains("`owner`")));
-        let bound = ScenarioSet {
-            scenarios: vec![scenario(&["receiver", "owner", "shares"], "withdraw")],
-        };
-        assert!(v.validate(&bound).errors.iter().any(|e| e.contains("not an open input")));
+        let ok = v.validate(&round(vec![scenario(&["receiver"], &["receiver"], "withdraw")]));
+        assert!(ok.errors.is_empty() && ok.doubts.is_empty(), "{ok:?}");
+        let everything = v.validate(&round(vec![scenario(&["receiver"], &["receiver", "owner"], "withdraw")]));
+        assert!(everything.errors.iter().any(|e| e.contains("split it by driver")));
+        let undriven = v.validate(&round(vec![scenario(&[], &["receiver"], "withdraw")]));
+        assert!(undriven.errors.iter().any(|e| e.contains("no `drivers`")));
+        let unmoved_driver = v.validate(&round(vec![scenario(&["owner"], &["receiver"], "withdraw")]));
+        assert!(unmoved_driver.errors.iter().any(|e| e.contains("does not move it")));
+        let bound = v.validate(&round(vec![scenario(&["shares"], &["shares"], "withdraw")]));
+        assert!(bound.errors.iter().any(|e| e.contains("not an open input")));
+        let same = v.validate(&round(vec![
+            scenario(&["owner"], &["owner"], "withdraw"),
+            scenario(&["owner"], &["owner"], "withdraw"),
+        ]));
+        assert!(same.errors.iter().any(|e| e.contains("same route")));
         // A project function outside the listing is questioned, not refused.
-        let unlisted = v.validate(&ScenarioSet {
-            scenarios: vec![scenario(&["receiver", "owner"], "sweep")],
-        });
+        let unlisted = v.validate(&round(vec![scenario(&["owner"], &["owner"], "sweep")]));
         assert!(unlisted.errors.is_empty(), "{unlisted:?}");
         assert!(unlisted.doubts.iter().any(|d| d.contains("not among the functions listed")));
-        let unknown = v.validate(&ScenarioSet {
-            scenarios: vec![scenario(&["receiver", "owner"], "nosuch")],
-        });
+        let unknown = v.validate(&round(vec![scenario(&["owner"], &["owner"], "nosuch")]));
         assert!(unknown.errors.iter().any(|e| e.contains("not a function of the project")));
-        let many = ScenarioSet {
-            scenarios: vec![
-                scenario(&["receiver"], "withdraw"),
-                scenario(&["owner"], "withdraw"),
-                scenario(&["owner"], "withdraw"),
-            ],
-        };
-        assert!(v.validate(&many).errors.iter().any(|e| e.contains("at most 2")));
+    }
+
+    #[test]
+    fn a_route_may_drive_more_inputs_when_the_rounds_left_could_not_cover_them_otherwise() {
+        let mut v = validator();
+        v.max_scenarios = 1;
+        v.max_dismissed_percent = 0;
+        v.min_moves_cap = 1;
+        let both = round(vec![scenario(&["receiver", "owner"], &["receiver", "owner"], "withdraw")]);
+        assert_eq!(v.drivers_cap(), 1);
+        assert!(v.validate(&both).errors.iter().any(|e| e.contains("at most 1")));
+        v.rounds_left = 1;
+        assert_eq!(v.drivers_cap(), 2);
+        assert_eq!(v.moves_cap(), 2);
+        let last = v.validate(&both);
+        assert!(last.errors.is_empty(), "{last:?}");
+    }
+
+    #[test]
+    fn the_round_that_ends_the_search_leaves_every_open_input_driven_or_dismissed() {
+        let mut v = validator();
+        let first = round(vec![scenario(&["receiver"], &["receiver"], "withdraw")]);
+        assert!(v.validate(&first).errors.is_empty());
+        let mut too_soon = first.clone();
+        too_soon.dismissed = vec![DismissedInput {
+            input: "owner".to_string(),
+            reason: "fixed by the allowance check, Vault.withdraw (src/Vault.sol:42)".to_string(),
+        }];
+        too_soon.done = true;
+        assert!(v.validate(&too_soon).errors.iter().any(|e| e.contains("at least 2 rounds")));
+        assert!(!v.ends_search(&too_soon));
+        v.prior.absorb(first);
+        // A later round may not repeat a route, nor stop with an input left.
+        let repeat = v.validate(&round(vec![scenario(&["receiver"], &["receiver"], "withdraw")]));
+        assert!(repeat.errors.iter().any(|e| e.contains("same route")));
+        let early = v.validate(&ScenarioRound {
+            done: true,
+            ..ScenarioRound::default()
+        });
+        assert!(early.errors.iter().any(|e| e.contains("`owner`")));
+        let vague = v.validate(&ScenarioRound {
+            dismissed: vec![DismissedInput {
+                input: "owner".to_string(),
+                reason: "with ordinary values the promise holds".to_string(),
+            }],
+            done: true,
+            ..ScenarioRound::default()
+        });
+        assert!(vague.errors.iter().any(|e| e.contains("cites no code")));
+        let dismissed = v.validate(&ScenarioRound {
+            dismissed: vec![DismissedInput {
+                input: "owner".to_string(),
+                reason: "fixed to msg.sender by Vault.withdraw (src/Vault.sol:42)".to_string(),
+            }],
+            done: true,
+            ..ScenarioRound::default()
+        });
+        assert!(dismissed.errors.is_empty(), "{dismissed:?}");
+        v.max_dismissed_percent = 0;
+        let capped = v.validate(&ScenarioRound {
+            dismissed: vec![DismissedInput {
+                input: "owner".to_string(),
+                reason: "fixed to msg.sender by Vault.withdraw (src/Vault.sol:42)".to_string(),
+            }],
+            done: true,
+            ..ScenarioRound::default()
+        });
+        assert!(capped.errors.iter().any(|e| e.contains("at most 0")));
+        v.max_dismissed_percent = 50;
+        let idle = v.validate(&ScenarioRound::default());
+        assert!(idle.errors.iter().any(|e| e.contains("`done` is false")));
+        // The last round, or the one that fills the task, also ends the search.
+        v.rounds_left = 1;
+        let last = v.validate(&round(vec![scenario(&["owner"], &["owner"], "withdraw")]));
+        assert!(last.errors.is_empty(), "{last:?}");
+        v.rounds_left = 3;
+        v.max_total = 2;
+        let full = v.validate(&round(vec![scenario(&["owner"], &["owner"], "withdraw")]));
+        assert!(full.errors.is_empty(), "{full:?}");
+        let over = v.validate(&round(vec![
+            scenario(&["owner"], &["owner"], "withdraw"),
+            scenario(&["receiver", "owner"], &["owner"], "withdraw"),
+        ]));
+        assert!(over.errors.iter().any(|e| e.contains("room for 1 more")));
     }
 }

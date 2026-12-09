@@ -15,7 +15,7 @@ use llmy::client::settings::LLMSettings;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-use crate::prompts::MatrixPromptContext;
+use crate::prompts::{MatrixPromptContext, UnitLimits};
 use crate::tools::{
     DoubtLedger, SubmitDraftTool, SubmitPropertiesTool, SubmitRowTool, SubmitTaskTool,
     SubmitUnitsTool,
@@ -35,9 +35,32 @@ pub struct MatrixArgs {
     /// unit agent writes) or `task` (one per task moving every open input).
     #[arg(long = "matrix-task-mode", default_value = "subtask")]
     pub task_mode: TaskMode,
-    /// Most scenarios one task's unit agent writes in `subtask` mode.
+    /// Most scenarios one task's unit agent writes in one round in `subtask` mode.
     #[arg(long = "matrix-max-subtasks-per-task", default_value_t = 5)]
     pub max_subtasks_per_task: usize,
+    /// Rounds of a task's unit agent: each later round is shown the routes so far and looks
+    /// for ones they do not take, until it finds none or this many rounds ran.
+    #[arg(long = "matrix-scenario-rounds", default_value_t = 3)]
+    pub scenario_rounds: usize,
+    /// Most scenarios of one task over all its rounds.
+    #[arg(long = "matrix-max-scenarios-total", default_value_t = 8)]
+    pub max_scenarios_total: usize,
+    /// Most open inputs one scenario drives.
+    #[arg(long = "matrix-scenario-max-drivers", default_value_t = 3)]
+    pub scenario_max_drivers: usize,
+    /// Most open inputs one scenario moves, as a percentage of the task's open inputs.
+    #[arg(long = "matrix-scenario-max-moves-percent", default_value_t = 50)]
+    pub scenario_max_moves_percent: usize,
+    /// Floor of that limit, for tasks with few open inputs.
+    #[arg(long = "matrix-scenario-min-moves-cap", default_value_t = 6)]
+    pub scenario_min_moves_cap: usize,
+    /// Rounds that run before a unit agent may end the search.
+    #[arg(long = "matrix-scenario-min-rounds", default_value_t = 2)]
+    pub scenario_min_rounds: usize,
+    /// Most open inputs a task may dismiss over all rounds, as a percentage of its open
+    /// inputs; the others must drive a route.
+    #[arg(long = "matrix-scenario-max-dismissed-percent", default_value_t = 25)]
+    pub scenario_max_dismissed_percent: usize,
     /// Agent step budget for one level draft.
     #[arg(long = "matrix-draft-max-steps", default_value_t = 90)]
     pub draft_max_steps: usize,
@@ -88,6 +111,13 @@ pub struct MatrixConfig {
     pub skip_property_merge: bool,
     pub task_mode: TaskMode,
     pub max_subtasks_per_task: usize,
+    pub scenario_rounds: usize,
+    pub max_scenarios_total: usize,
+    pub scenario_max_drivers: usize,
+    pub scenario_max_moves_percent: usize,
+    pub scenario_min_moves_cap: usize,
+    pub scenario_min_rounds: usize,
+    pub scenario_max_dismissed_percent: usize,
     pub task_checkpoint_step: usize,
     pub draft_budget: RunBudget,
     pub properties_budget: RunBudget,
@@ -118,6 +148,13 @@ impl MatrixArgs {
             skip_property_merge: self.skip_property_merge,
             task_mode: self.task_mode,
             max_subtasks_per_task: self.max_subtasks_per_task.max(1),
+            scenario_rounds: self.scenario_rounds.max(1),
+            max_scenarios_total: self.max_scenarios_total.max(1),
+            scenario_max_drivers: self.scenario_max_drivers.max(1),
+            scenario_max_moves_percent: self.scenario_max_moves_percent.clamp(1, 100),
+            scenario_min_moves_cap: self.scenario_min_moves_cap.max(1),
+            scenario_min_rounds: self.scenario_min_rounds.max(1),
+            scenario_max_dismissed_percent: self.scenario_max_dismissed_percent.min(100),
             task_checkpoint_step: self.task_checkpoint_step,
             draft_budget: self.budget(self.draft_max_steps),
             properties_budget: self.budget(self.properties_max_steps),
@@ -512,8 +549,8 @@ impl MatrixStage {
         Ok(task)
     }
 
-    /// Stage 4 for one task: the scenarios its unit agent writes; persisted at
-    /// `matrix/units/<task>.json`.
+    /// Stage 4 for one task: the scenarios its unit agent writes over its rounds; persisted at
+    /// `matrix/units/<task>.json` after every round, so a rerun resumes at the next round.
     pub async fn units_for_task(
         &self,
         matrix: &CoverageMatrix,
@@ -525,8 +562,13 @@ impl MatrixStage {
             .units_dir
             .join(&task.id)
             .with_extension("json");
-        if let Some(existing) = self.store.read_optional::<ScenarioSet>(&path).await? {
-            return Ok(existing);
+        let mut set = self
+            .store
+            .read_optional::<ScenarioSet>(&path)
+            .await?
+            .unwrap_or_default();
+        if set.complete {
+            return Ok(set);
         }
         let prompt = self.prompt_context();
         // The listing the task agent chose from (what the obligations' anchors and the
@@ -547,45 +589,71 @@ impl MatrixStage {
             universe.push(anchor);
         }
         let functions = self.tools.index.extent_functions(&universe);
-        let attempted = Arc::new(AtomicBool::new(false));
-        let tool = SubmitUnitsTool {
-            validator: UnitsValidator {
-                task: task.clone(),
-                functions: functions.clone(),
-                exposed: self.tools.index.exposed_functions(),
-                max_scenarios: self.config.max_subtasks_per_task,
-            },
-            doubts: DoubtLedger::default(),
-            accepted: Arc::new(AtomicBool::new(false)),
-            value: Arc::new(Mutex::new(None)),
-            attempted: attempted.clone(),
-        };
-        let mut tools = self.tools.tool_box();
-        tools.add_tool(tool.clone());
-        self.run_until_accepted(
-            Stage::Unit,
-            format!("unit-{}", task.id),
-            &self.config.unit_budget,
-            tools,
-            prompt.units_system(self.config.max_subtasks_per_task),
-            prompt.units_user(matrix, task, &functions, self.config.max_subtasks_per_task),
-            MatrixPromptContext::nudge("submit_units"),
-            &tool.accepted,
-            Some(&tool.doubts),
-            Some(ProgressCheckpoint {
-                flag: attempted,
-                by_step: self.config.task_checkpoint_step,
-                message: MatrixPromptContext::units_checkpoint(self.config.task_checkpoint_step),
-            }),
-        )
-        .await?;
-        let set = tool
-            .value
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-            .ok_or_else(|| eyre!("{}: accepted scenarios missing", task.id))?;
-        self.store.write(&path, &set).await?;
+        while !set.complete {
+            let round = set.rounds;
+            let rounds_left = self.config.scenario_rounds.saturating_sub(round);
+            let attempted = Arc::new(AtomicBool::new(false));
+            let tool = SubmitUnitsTool {
+                validator: UnitsValidator {
+                    task: task.clone(),
+                    functions: functions.clone(),
+                    exposed: self.tools.index.exposed_functions(),
+                    prior: set.clone(),
+                    max_scenarios: self.config.max_subtasks_per_task,
+                    max_total: self.config.max_scenarios_total,
+                    max_drivers: self.config.scenario_max_drivers,
+                    max_moves_percent: self.config.scenario_max_moves_percent,
+                    min_moves_cap: self.config.scenario_min_moves_cap,
+                    min_rounds: self.config.scenario_min_rounds,
+                    max_dismissed_percent: self.config.scenario_max_dismissed_percent,
+                    rounds_left,
+                },
+                doubts: DoubtLedger::default(),
+                accepted: Arc::new(AtomicBool::new(false)),
+                value: Arc::new(Mutex::new(None)),
+                attempted: attempted.clone(),
+            };
+            let limits = UnitLimits {
+                per_round: self.config.max_subtasks_per_task,
+                room: self
+                    .config
+                    .max_scenarios_total
+                    .saturating_sub(set.scenarios.len()),
+                drivers: tool.validator.drivers_cap(),
+                moves: tool.validator.moves_cap(),
+                dismissals: tool.validator.dismissals_left(),
+                may_finish: tool.validator.may_finish(),
+                last_round: tool.validator.last_round(),
+            };
+            let mut tools = self.tools.tool_box();
+            tools.add_tool(tool.clone());
+            self.run_until_accepted(
+                Stage::Unit,
+                format!("unit-{}-r{}", task.id, round + 1),
+                &self.config.unit_budget,
+                tools,
+                prompt.units_system(),
+                prompt.units_user(matrix, task, &functions, &set, &limits),
+                MatrixPromptContext::nudge("submit_units"),
+                &tool.accepted,
+                Some(&tool.doubts),
+                Some(ProgressCheckpoint {
+                    flag: attempted,
+                    by_step: self.config.task_checkpoint_step,
+                    message: MatrixPromptContext::units_checkpoint(self.config.task_checkpoint_step),
+                }),
+            )
+            .await?;
+            let accepted = tool
+                .value
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take()
+                .ok_or_else(|| eyre!("{}: accepted scenarios missing", task.id))?;
+            set.complete = tool.validator.ends_search(&accepted);
+            set.absorb(accepted);
+            self.store.write(&path, &set).await?;
+        }
         Ok(set)
     }
 

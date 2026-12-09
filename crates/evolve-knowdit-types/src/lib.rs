@@ -37,8 +37,8 @@ pub use reflection::{
 pub use report::{CellStatus, CoverageCell, CoverageSummary, RunSummary};
 pub use store::{JsonStore, RunLayout};
 pub use task::{
-    BoundInput, CallStep, ConsumedInput, FunctionRef, InputKind, Scenario, ScenarioMove,
-    ScenarioSet, TaskCell, TaskMode, TaskSet, VerificationTask,
+    BoundInput, CallStep, ConsumedInput, DismissedInput, FunctionRef, InputKind, Scenario,
+    ScenarioMove, ScenarioRound, ScenarioSet, TaskCell, TaskMode, TaskSet, VerificationTask,
 };
 pub use verify::{
     EvidenceKind, Finding, FindingCluster, FindingDraft, ForgeRunDigest, ForgeRunKind,

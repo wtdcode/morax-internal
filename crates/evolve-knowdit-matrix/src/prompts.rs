@@ -4,8 +4,8 @@
 
 use evolve_knowdit_project::ExtentFunction;
 use evolve_knowdit_types::{
-    CellRef, CoverageMatrix, Dimension, InputKind, MatrixDraft, Property, ScopeContext,
-    SourceAnchor, Subject, VerificationTask,
+    CellRef, CoverageMatrix, Dimension, InputKind, MatrixDraft, Property, ScenarioSet,
+    ScopeContext, SourceAnchor, Subject, VerificationTask,
 };
 
 /// The audit model as every matrix agent sees it. Fixed text; the protocol-specific part is
@@ -48,6 +48,21 @@ impl AuditModel {
         }
         .to_string()
     }
+}
+
+/// The limits one round of a task's unit agent works under.
+pub struct UnitLimits {
+    /// Most scenarios in this round, and room left over all rounds.
+    pub per_round: usize,
+    pub room: usize,
+    /// Most drivers and moves one scenario lists.
+    pub drivers: usize,
+    pub moves: usize,
+    /// Open inputs the task may still dismiss.
+    pub dismissals: usize,
+    /// `done` may end the search in this round.
+    pub may_finish: bool,
+    pub last_round: bool,
 }
 
 /// Protocol-specific facts rendered into every matrix prompt.
@@ -371,7 +386,7 @@ impl MatrixPromptContext {
 
     // ---- stage 4: the scenarios of one task ------------------------------------------------
 
-    pub fn units_system(&self, max_scenarios: usize) -> String {
+    pub fn units_system(&self) -> String {
         let kinds = [
             ("parameter", InputKind::Parameter),
             ("value", InputKind::Value),
@@ -393,11 +408,13 @@ impl MatrixPromptContext {
              You design the reproduction tests of one task of the audit's coverage matrix. The task is the ledger of one function against one cell's obligation: what the function's execution consumes, and which of those inputs a check binds. Every consumed input no check binds is open. You write the scenarios that move the open inputs; a reproduction agent builds each scenario as one Foundry test compiled against this repository, and a test that reaches the cell's violating post-state becomes a finding for the client.\n\n\
              {threat}\n\n\
              ## What a scenario is\n\
-             - One distinct reproduction test of the task's function: `title` (one line naming what the test reproduces), `moves` (the open inputs it moves together, each `input` copied exactly from the open inputs, with `how`: the value it takes, when, and through which call), `sequence` (the calls in order, each with `caller`, `contract` and `function` copied from the listing or from the code, and `intention`), `observe` (the post-state, over project state, that shows the cell's promise failing).\n\
+             - One route to the cell's violation, built as one reproduction test of the task's function: `title` (one line naming the route), `drivers` (the open inputs the route pushes out of their ordinary range to break the promise, each copied exactly), `moves` (the open inputs the test sets on purpose, each `input` copied exactly, with `how`: the value it takes, when, and through which call: the drivers, and only what they need alongside), `sequence` (the calls in order, each with `caller`, `contract` and `function` copied from the listing or from the code, and `intention`), `observe` (the post-state, over project state, that shows the cell's promise failing).\n\
+             - A route is named by its drivers. Ask of each open input: if this one alone took its worst value (zero, the maximum, a stale or foreign record, a reentrant callee, a boundary moment), would the promise break? An input that would is the driver of its own route; two inputs that break it only together drive one route.\n\
+             - Every input a scenario does not list keeps the ordinary value the setup gives it. A scenario that sets every open input is not one route but several mixed together, and a test of it shows none of them clearly.\n\
+             - Two scenarios with the same drivers are the same route, even when the calls before them differ: the setup that reaches a driver is not a new route.\n\
              - The sequence starts with a call its caller can send. A function reached only internally or as a callback is reached through the entry point that calls it: that entry point comes first.\n\
-             - Group inputs into one scenario when one test moves them together: the amount and the recipient of one call, the storage another entry point writes and the call that then reads it. Keep inputs apart when moving them are different tests.\n\
-             - The scenarios of a task differ in what they move or how. Two scenarios that would build the same test are one scenario. Write as many as the distinct tests need, at most {max_scenarios}.\n\
-             - Every open input is moved by at least one scenario.\n\
+             ## Coverage\n\
+             Scenarios are written over rounds. Each round after the first is shown the routes so far and looks for the ones they miss: an input no scenario drives yet, a pair of inputs none drives together, a different mechanism through a driver that changes which code runs. When the search ends, every open input drives some scenario or is `dismissed`. Dismissal is the exception, for a few inputs at most: an input is dismissed only when a check in the code fixes every value it can take, and the reason names that check with its location (`Contract.function`, file:line). That the promise holds while the input keeps an ordinary value is never a reason: a route is exactly what happens when it does not. An input dismissed without cause is a route the audit never tests.\n\
              ## How an open input of each kind is moved\n\
              {kinds}\n\
              ## Rules\n\
@@ -418,9 +435,18 @@ impl MatrixPromptContext {
         matrix: &CoverageMatrix,
         task: &VerificationTask,
         functions: &[ExtentFunction],
-        max_scenarios: usize,
+        set: &ScenarioSet,
+        limits: &UnitLimits,
     ) -> String {
-        let mut out = format!("Write the scenarios of task {}.\n\n", task.id);
+        let round = set.rounds + 1;
+        let mut out = if set.rounds == 0 {
+            format!("Write the scenarios of task {} (round 1).\n\n", task.id)
+        } else {
+            format!(
+                "Find the routes of task {} that the earlier rounds missed (round {round}).\n\n",
+                task.id
+            )
+        };
         for c in &task.cells {
             if let Some(s) = matrix.subjects.get(&c.cell.subject_id) {
                 out.push_str(&format!("## Subject\n{}\n\n", Self::render_subject(s)));
@@ -445,9 +471,36 @@ impl MatrixPromptContext {
                 out.push_str(&format!("- `{}`: {} → {}\n", b.input, b.check, b.fixes));
             }
         }
-        out.push_str("\nOpen inputs (every one is moved by at least one scenario; copy `input` exactly):\n");
+        out.push_str("\nOpen inputs (copy `input` exactly):\n");
         for c in task.open_inputs() {
             out.push_str(&format!("- `{}` [{:?}, decided by {}]\n", c.input, c.kind, c.decided_by));
+        }
+        if set.rounds > 0 {
+            out.push_str("\n## Routes the earlier rounds wrote\n");
+            for (i, s) in set.scenarios.iter().enumerate() {
+                out.push_str(&format!(
+                    "{}. {} — drives {}; observes: {}\n",
+                    i + 1,
+                    s.title,
+                    s.drivers.iter().map(|d| format!("`{d}`")).collect::<Vec<_>>().join(", "),
+                    s.observe
+                ));
+            }
+            if !set.dismissed.is_empty() {
+                out.push_str("\nDismissed earlier:\n");
+                for d in &set.dismissed {
+                    out.push_str(&format!("- `{}`: {}\n", d.input, d.reason));
+                }
+            }
+            let left = set.uncovered(task);
+            if left.is_empty() {
+                out.push_str("\nEvery open input already drives a route or is dismissed. Look for what the routes above still miss: a pair of inputs none drives together, or a driver whose other extreme or other code path breaks the promise differently. Set `done` when none is left.\n");
+            } else {
+                out.push_str("\nOpen inputs no route drives and nothing dismisses yet (start here):\n");
+                for c in left {
+                    out.push_str(&format!("- `{}` [{:?}]\n", c.input, c.kind));
+                }
+            }
         }
         out.push_str("\n## Functions of this task (a starting list: the task agent's listing and the task's function; a call outside it is questioned once, and kept if you submit it again with the step's `intention` saying why the sequence needs it)\n");
         let mut last_contract = String::new();
@@ -466,7 +519,19 @@ impl MatrixPromptContext {
             }
         }
         out.push_str(&format!(
-            "\n## Payload shape of `submit_units`\n```json\n{{\n  \"scenarios\": [\n    {{\n      \"title\": \"withdraw burns the owner's shares and pays a receiver the owner never chose\",\n      \"moves\": [\n        {{\"input\": \"owner (whose shares are burned)\", \"how\": \"an account holding shares that approved the caller for a smaller amount\"}},\n        {{\"input\": \"receiver (who is paid)\", \"how\": \"the caller's own address\"}}\n      ],\n      \"sequence\": [\n        {{\"caller\": \"owner\", \"contract\": \"Vault\", \"function\": \"deposit\", \"intention\": \"owner holds shares\"}},\n        {{\"caller\": \"unprivileged caller\", \"contract\": \"Vault\", \"function\": \"withdraw\", \"intention\": \"burn owner's shares and pay the caller\"}}\n      ],\n      \"observe\": \"the caller received assets for shares owner never authorised it to redeem\"\n    }},\n    {{\n      \"title\": \"withdraw settles at an oracle price moved within the transaction\",\n      \"moves\": [\n        {{\"input\": \"the price read from the oracle at execution\", \"how\": \"moved by a swap in the pool the oracle reads, in the same transaction\"}}\n      ],\n      \"sequence\": [\n        {{\"caller\": \"unprivileged caller\", \"contract\": \"Vault\", \"function\": \"withdraw\", \"intention\": \"redeem right after the price moved\"}}\n      ],\n      \"observe\": \"the caller received more assets than its shares are worth at the unmoved price\"\n    }}\n  ]\n}}\n```\nAt most {max_scenarios} scenarios; every open input is moved by at least one; `moves[].input` is an open input copied exactly; `sequence[].contract` and `function` are copied from the listing or from the code.\n\nRead the function, then call `submit_units`."
+            "\n## Payload shape of `submit_units`\n```json\n{{\n  \"scenarios\": [\n    {{\n      \"title\": \"withdraw burns the owner's shares and pays a receiver the owner never chose\",\n      \"drivers\": [\"owner (whose shares are burned)\"],\n      \"moves\": [\n        {{\"input\": \"owner (whose shares are burned)\", \"how\": \"an account holding shares that approved the caller for a smaller amount\"}},\n        {{\"input\": \"receiver (who is paid)\", \"how\": \"the caller's own address\"}}\n      ],\n      \"sequence\": [\n        {{\"caller\": \"owner\", \"contract\": \"Vault\", \"function\": \"deposit\", \"intention\": \"owner holds shares\"}},\n        {{\"caller\": \"unprivileged caller\", \"contract\": \"Vault\", \"function\": \"withdraw\", \"intention\": \"burn owner's shares and pay the caller\"}}\n      ],\n      \"observe\": \"the caller received assets for shares owner never authorised it to redeem\"\n    }},\n    {{\n      \"title\": \"withdraw settles at an oracle price moved within the transaction\",\n      \"drivers\": [\"the price read from the oracle at execution\"],\n      \"moves\": [\n        {{\"input\": \"the price read from the oracle at execution\", \"how\": \"moved by a swap in the pool the oracle reads, in the same transaction\"}}\n      ],\n      \"sequence\": [\n        {{\"caller\": \"unprivileged caller\", \"contract\": \"Vault\", \"function\": \"withdraw\", \"intention\": \"redeem right after the price moved\"}}\n      ],\n      \"observe\": \"the caller received more assets than its shares are worth at the unmoved price\"\n    }}\n  ],\n  \"dismissed\": [\n    {{\"input\": \"deadline\", \"reason\": \"compared only against block.timestamp before any state is read; no value reaches the payout\"}}\n  ],\n  \"done\": false\n}}\n```\nThis round: at most {per_round} scenarios (room for {room} more in all); at most {drivers} drivers and {moves} moves per scenario; every driver is among the scenario's moves; no two scenarios of the task drive the same inputs; at most {dismissals} more dismissals, each reason citing the check that fixes the input (file:line); `moves[].input`, `drivers[]` and `dismissed[].input` are open inputs copied exactly; `sequence[].contract` and `function` are copied from the listing or from the code.\n{ending}\n\nRead the function, then call `submit_units`.",
+            per_round = limits.per_round.min(limits.room),
+            room = limits.room,
+            drivers = limits.drivers,
+            moves = limits.moves,
+            dismissals = limits.dismissals,
+            ending = if limits.last_round {
+                "This is the last round: when it is accepted, every open input must drive a scenario or be dismissed."
+            } else if !limits.may_finish {
+                "Write the routes you find and leave `done` false: a later round is shown them and looks for more."
+            } else {
+                "Set `done` when no route is left: then every open input must drive a scenario or be dismissed."
+            },
         ));
         out
     }
@@ -474,7 +539,7 @@ impl MatrixPromptContext {
     /// Sent whenever a unit agent has spent `step` more steps without calling `submit_units`.
     pub fn units_checkpoint(step: usize) -> String {
         format!(
-            "You have used {step} more steps without calling `submit_units`. Stop reading and submit this task's scenarios now: the distinct reproduction tests, the open inputs each moves, the calls from the first one its caller sends, and what each observes. A rejected submission returns the exact problems, which is cheaper than another file read."
+            "You have used {step} more steps without calling `submit_units`. Stop reading and submit this round's scenarios now: the routes, the inputs each drives and sets, the calls from the first one its caller sends, and what each observes. A rejected submission returns the exact problems, which is cheaper than another file read."
         )
     }
 

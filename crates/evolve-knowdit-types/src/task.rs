@@ -171,13 +171,18 @@ pub struct ScenarioMove {
     pub how: String,
 }
 
-/// One reproduction of a task, written by the task's unit agent: one distinct reproduction
-/// test of the task's function.
+/// One reproduction of a task, written by the task's unit agent: one route to the cell's
+/// violation, named by the open inputs whose abnormal value it relies on.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct Scenario {
     /// One line naming what the test reproduces.
     pub title: String,
-    /// The open inputs this scenario moves together, each with how.
+    /// The open inputs the route drives to an abnormal value to break the promise, each
+    /// copied exactly; every one is also among `moves`.
+    #[serde(default)]
+    pub drivers: Vec<String>,
+    /// The open inputs this scenario deliberately sets, each with how: its drivers and what
+    /// they need alongside. Every other input keeps the ordinary value the setup gives it.
     pub moves: Vec<ScenarioMove>,
     /// The calls, in order, from the first one the caller sends to the one after which the
     /// promise is observed.
@@ -186,18 +191,85 @@ pub struct Scenario {
     pub observe: String,
 }
 
-/// The scenarios one task's unit agent writes; together they move every open input.
+/// An open input the unit agent judged unable to change the cell's violation, with why.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DismissedInput {
+    /// One open entry of the task's `consumes`, copied exactly.
+    pub input: String,
+    /// Why no value of it can break the promise through this function.
+    pub reason: String,
+}
+
+/// One round of a task's unit agent: new routes, the open inputs it rules out, and whether
+/// the search is over.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ScenarioRound {
+    pub scenarios: Vec<Scenario>,
+    #[serde(default)]
+    pub dismissed: Vec<DismissedInput>,
+    /// No route is left that the scenarios so far do not take.
+    #[serde(default)]
+    pub done: bool,
+}
+
+impl ScenarioRound {
+    /// Drops control characters from the input names, as the task's are.
+    pub fn strip_control_characters(&mut self) {
+        for s in &mut self.scenarios {
+            for m in &mut s.moves {
+                m.input.retain(|ch| !ch.is_control());
+            }
+            for d in &mut s.drivers {
+                d.retain(|ch| !ch.is_control());
+            }
+        }
+        for d in &mut self.dismissed {
+            d.input.retain(|ch| !ch.is_control());
+        }
+    }
+}
+
+/// The scenarios one task's unit agent writes over its rounds; when complete, every open input
+/// drives a scenario or is dismissed with a reason.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct ScenarioSet {
     pub scenarios: Vec<Scenario>,
+    #[serde(default)]
+    pub dismissed: Vec<DismissedInput>,
+    /// Rounds run so far.
+    #[serde(default)]
+    pub rounds: usize,
+    /// No further round runs. A set written before rounds existed is complete.
+    #[serde(default = "ScenarioSet::complete_by_default")]
+    pub complete: bool,
 }
 
 impl ScenarioSet {
-    /// Drops control characters from the moved input names, as the task's are.
-    pub fn strip_control_characters(&mut self) {
-        for m in self.scenarios.iter_mut().flat_map(|s| s.moves.iter_mut()) {
-            m.input.retain(|ch| !ch.is_control());
-        }
+    fn complete_by_default() -> bool {
+        true
+    }
+
+    /// Adds an accepted round.
+    pub fn absorb(&mut self, round: ScenarioRound) {
+        self.scenarios.extend(round.scenarios);
+        self.dismissed.extend(round.dismissed);
+        self.rounds += 1;
+    }
+
+    /// The open inputs of `task` that no scenario drives and no dismissal covers.
+    pub fn uncovered<'a>(&self, task: &'a VerificationTask) -> Vec<&'a ConsumedInput> {
+        task.open_inputs()
+            .into_iter()
+            .filter(|c| {
+                let name = c.input.trim();
+                !self
+                    .scenarios
+                    .iter()
+                    .flat_map(|s| s.drivers.iter())
+                    .any(|d| d.trim() == name)
+                    && !self.dismissed.iter().any(|d| d.input.trim() == name)
+            })
+            .collect()
     }
 }
 
@@ -357,9 +429,22 @@ impl TaskSet {
                             cells: task.cells.clone(),
                             function: task.function.clone(),
                             claim: format!(
-                                "{} This reproduction: {}. It moves these inputs {function} reads and none of its checks fixes:\n{how}",
+                                "{} This reproduction: {}.{} It moves these inputs {function} reads and none of its checks fixes:\n{how}",
                                 task.claim.trim_end(),
-                                scenario.title.trim_end_matches('.')
+                                scenario.title.trim_end_matches('.'),
+                                if scenario.drivers.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(
+                                        " The route relies on the abnormal value of {}; every input not listed keeps its ordinary value.",
+                                        scenario
+                                            .drivers
+                                            .iter()
+                                            .map(|d| format!("`{d}`"))
+                                            .collect::<Vec<_>>()
+                                            .join(", ")
+                                    )
+                                }
                             ),
                             consumes: task.consumes.clone(),
                             binds: task.binds.clone(),
@@ -530,6 +615,7 @@ mod tests {
     fn scenario(title: &str, inputs: &[&str]) -> Scenario {
         Scenario {
             title: title.to_string(),
+            drivers: inputs.iter().map(|input| input.to_string()).collect(),
             moves: inputs
                 .iter()
                 .map(|input| ScenarioMove {
@@ -568,11 +654,38 @@ mod tests {
         t.strip_control_characters();
         assert_eq!(t.consumes[0].input, tail);
         assert_eq!(t.binds[0].input, "amount");
-        let mut set = ScenarioSet {
+        let mut round = ScenarioRound {
             scenarios: vec![scenario("nul", &[&format!("{tail}\u{0}")])],
+            ..ScenarioRound::default()
         };
-        set.strip_control_characters();
-        assert_eq!(set.scenarios[0].moves[0].input, tail);
+        round.strip_control_characters();
+        assert_eq!(round.scenarios[0].moves[0].input, tail);
+        assert_eq!(round.scenarios[0].drivers[0], tail);
+    }
+
+    #[test]
+    fn an_open_input_is_covered_when_a_scenario_drives_it_or_it_is_dismissed() {
+        let t = task("A1xP1", &["amount", "to", "deadline"], &["deadline"]);
+        let mut set = ScenarioSet::default();
+        let mut moved_only = scenario("zero amount", &["amount", "to"]);
+        moved_only.drivers = vec!["amount".to_string()];
+        set.absorb(ScenarioRound {
+            scenarios: vec![moved_only],
+            ..ScenarioRound::default()
+        });
+        let left: Vec<&str> = set.uncovered(&t).iter().map(|c| c.input.as_str()).collect();
+        assert_eq!(left, ["to"]);
+        set.absorb(ScenarioRound {
+            dismissed: vec![DismissedInput {
+                input: "to".to_string(),
+                reason: "only the caller's own account".to_string(),
+            }],
+            ..ScenarioRound::default()
+        });
+        assert!(set.uncovered(&t).is_empty());
+        assert_eq!(set.rounds, 2);
+        let old: ScenarioSet = serde_json::from_str(r#"{"scenarios":[]}"#).expect("an old set parses");
+        assert!(old.complete);
     }
 
     #[test]
@@ -588,12 +701,14 @@ mod tests {
                 "A1xP1".to_string(),
                 ScenarioSet {
                     scenarios: vec![scenario("zero amount", &["amount"]), scenario("foreign to", &["to"])],
+                    ..ScenarioSet::default()
                 },
             ),
             (
                 "A2xP1".to_string(),
                 ScenarioSet {
                     scenarios: vec![scenario("max amount", &["amount"])],
+                    ..ScenarioSet::default()
                 },
             ),
         ]);
@@ -625,7 +740,7 @@ mod tests {
         let set = TaskSet { tasks: vec![task("A1xP1", &[], &["amount"])] };
         let scenarios = BTreeMap::from([(
             "A1xP1".to_string(),
-            ScenarioSet { scenarios: vec![scenario("s", &["amount"])] },
+            ScenarioSet { scenarios: vec![scenario("s", &["amount"])], ..ScenarioSet::default() },
         )]);
         assert!(set.units(TaskMode::Subtask, &scenarios).is_empty());
     }
