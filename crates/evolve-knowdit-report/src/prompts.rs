@@ -19,8 +19,13 @@ impl MergePrompt {
         out
     }
 
-    pub fn user(findings: &[Finding]) -> String {
-        let mut out = String::from("Findings:\n");
+    /// `joining`: each entry stands for a cluster an earlier pass formed from one batch.
+    pub fn user(findings: &[Finding], joining: bool) -> String {
+        let mut out = String::new();
+        if joining {
+            out.push_str("The findings were clustered in batches grouped by the function they cite. Each entry below stands for one of those clusters: its representative's write-up with the cluster's root cause. Join entries only when one fix in the code closes both, typically the same mechanism reported at different functions; leave every other entry in a cluster of its own.\n\n");
+        }
+        out.push_str("Findings:\n");
         for f in findings {
             out.push_str(&format!(
                 "- {}: [{:?}] {} | location: {} | root cause: {} | impact: {} | cells: {}\n",

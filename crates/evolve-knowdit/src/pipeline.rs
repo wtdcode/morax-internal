@@ -545,6 +545,7 @@ impl ReportStep {
                 max_nudges: args.merge_max_nudges,
             },
             retries: args.merge_agent_retries,
+            batch_findings: args.merge_batch_findings,
             debug_prefix: args.merge_debug_prefix.clone(),
             llm,
             settings: None,

@@ -243,6 +243,17 @@ pub struct Finding {
     pub updated_claim: Option<String>,
 }
 
+impl Finding {
+    /// The function the location names first, such as `Lender.redeem`.
+    pub fn cited_function(&self) -> &str {
+        let location = self.draft.location.trim();
+        location
+            .split(|c: char| c.is_whitespace() || c == '(')
+            .next()
+            .unwrap_or(location)
+    }
+}
+
 /// Findings that share one root cause, merged for the report.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct FindingCluster {
