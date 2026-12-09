@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -31,6 +31,9 @@ pub struct MergeArgs {
     /// and the batches' clusters are joined in further passes.
     #[arg(long = "merge-batch-findings", default_value_t = 120)]
     pub merge_batch_findings: usize,
+    /// Most distinct cited functions one cluster may span.
+    #[arg(long = "merge-max-functions-per-cluster", default_value_t = 6)]
+    pub merge_max_functions_per_cluster: usize,
     #[arg(long = "merge-debug-prefix", default_value = "merge")]
     pub merge_debug_prefix: String,
 }
@@ -41,13 +44,44 @@ pub struct ClustersPayload {
     pub clusters: Vec<FindingCluster>,
 }
 
-/// The merge agent's submit tool: checks that the clusters partition the findings, stores
-/// them and raises `accepted`.
+/// The merge agent's submit tool: checks that the clusters partition the entries and that
+/// no cluster spans more than `max_functions` cited functions, stores them and raises
+/// `accepted`.
 #[derive(Debug, Clone)]
 pub struct SubmitClustersTool {
     pub finding_ids: Vec<String>,
+    /// The functions each entry's findings cite.
+    pub functions: BTreeMap<String, BTreeSet<String>>,
+    pub max_functions: usize,
     pub accepted: Arc<AtomicBool>,
     pub value: Arc<Mutex<Option<Vec<FindingCluster>>>>,
+}
+
+impl SubmitClustersTool {
+    /// Clusters whose members cite more functions than one root cause plausibly spans.
+    pub fn spread_errors(&self, clusters: &[FindingCluster]) -> Vec<String> {
+        clusters
+            .iter()
+            .filter_map(|c| {
+                let spanned: BTreeSet<&str> = c
+                    .members
+                    .iter()
+                    .filter_map(|m| self.functions.get(m))
+                    .flatten()
+                    .map(String::as_str)
+                    .collect();
+                (spanned.len() > self.max_functions).then(|| {
+                    format!(
+                        "the cluster of {} spans {} functions ({}), more than {}: findings in different functions share a root cause only when one fix in the code closes all of them; split it by mechanism",
+                        c.representative,
+                        spanned.len(),
+                        spanned.into_iter().collect::<Vec<_>>().join(", "),
+                        self.max_functions
+                    )
+                })
+            })
+            .collect()
+    }
 }
 
 impl Tool for SubmitClustersTool {
@@ -59,7 +93,8 @@ impl Tool for SubmitClustersTool {
 
     async fn invoke(&self, args: ClustersPayload) -> Result<String, LLMYError> {
         let clusters = args.clusters;
-        let errors = FindingCluster::structural_errors(&clusters, &self.finding_ids);
+        let mut errors = FindingCluster::structural_errors(&clusters, &self.finding_ids);
+        errors.extend(self.spread_errors(&clusters));
         if !errors.is_empty() {
             return Ok(format!(
                 "rejected: {} problem(s). Fix all of them and call submit_clusters again with the whole payload.\n- {}",
@@ -80,6 +115,7 @@ impl Tool for SubmitClustersTool {
 struct MergeEntry {
     finding: Finding,
     cluster: FindingCluster,
+    functions: BTreeSet<String>,
 }
 
 impl MergeEntry {
@@ -91,6 +127,7 @@ impl MergeEntry {
                 members: vec![finding.id.clone()],
                 root_cause: finding.draft.root_cause.clone(),
             },
+            functions: BTreeSet::from([finding.cited_function().to_string()]),
         }
     }
 
@@ -109,9 +146,11 @@ impl MergeEntry {
             .map(|c| {
                 let representative = entry(&c.representative)?;
                 let mut members = Vec::new();
+                let mut functions = BTreeSet::new();
                 for id in &c.members {
                     let e = entry(id)?;
                     members.extend(e.cluster.members.iter().cloned());
+                    functions.extend(e.functions.iter().cloned());
                 }
                 let mut finding = representative.finding.clone();
                 finding.draft.root_cause = c.root_cause.clone();
@@ -122,6 +161,7 @@ impl MergeEntry {
                         members,
                         root_cause: c.root_cause,
                     },
+                    functions,
                 })
             })
             .collect()
@@ -168,6 +208,7 @@ pub struct FindingMerger {
     pub budget: RunBudget,
     pub retries: usize,
     pub batch_findings: usize,
+    pub max_functions: usize,
     pub debug_prefix: String,
     pub llm: LLM,
     pub settings: Option<LLMSettings>,
@@ -220,16 +261,23 @@ impl FindingMerger {
         label: &str,
     ) -> Result<Vec<FindingCluster>> {
         let finding_ids: Vec<String> = batch.iter().map(|e| e.finding.id.clone()).collect();
+        let functions: BTreeMap<String, BTreeSet<String>> = batch
+            .iter()
+            .map(|e| (e.finding.id.clone(), e.functions.clone()))
+            .collect();
         let shown: Vec<Finding> = batch.iter().map(|e| e.finding.clone()).collect();
         let system = MergePrompt::system(
             &self.scope,
             &self.tools.index.render_overview(),
             &self.tools.render_tool_guide(),
+            self.max_functions,
         );
         let user = MergePrompt::user(&shown, joining);
         for attempt in 0..=self.retries {
             let tool = SubmitClustersTool {
                 finding_ids: finding_ids.clone(),
+                functions: functions.clone(),
+                max_functions: self.max_functions,
                 accepted: Arc::new(AtomicBool::new(false)),
                 value: Arc::new(Mutex::new(None)),
             };
@@ -344,6 +392,33 @@ mod tests {
         assert_eq!(joined.len(), 1);
         assert_eq!(joined[0].cluster.representative, "F-3");
         assert_eq!(joined[0].cluster.members, vec!["F-1", "F-2", "F-3"]);
+        assert_eq!(joined[0].functions.len(), 2);
         assert!(MergeEntry::join(&second_input, vec![cluster("F-9", &["F-9"])]).is_err());
+    }
+
+    #[test]
+    fn a_cluster_spanning_too_many_functions_is_rejected() {
+        let tool = SubmitClustersTool {
+            finding_ids: vec!["F-1".into(), "F-2".into(), "F-3".into()],
+            functions: [
+                ("F-1", "Lender.redeem"),
+                ("F-2", "Vault.deposit"),
+                ("F-3", "Lender.buy"),
+            ]
+            .iter()
+            .map(|(id, f)| (id.to_string(), BTreeSet::from([f.to_string()])))
+            .collect(),
+            max_functions: 2,
+            accepted: Arc::new(AtomicBool::new(false)),
+            value: Arc::new(Mutex::new(None)),
+        };
+        let lumped = tool.spread_errors(&[cluster("F-1", &["F-1", "F-2", "F-3"])]);
+        assert!(
+            lumped.iter().any(|e| e.contains("spans 3 functions")),
+            "{lumped:?}"
+        );
+        let split =
+            tool.spread_errors(&[cluster("F-1", &["F-1", "F-2"]), cluster("F-3", &["F-3"])]);
+        assert!(split.is_empty(), "{split:?}");
     }
 }

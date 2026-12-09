@@ -5,11 +5,19 @@ use evolve_knowdit_types::{Finding, ScopeContext};
 pub struct MergePrompt;
 
 impl MergePrompt {
-    pub fn system(scope: &ScopeContext, overview: &str, tool_guide: &str) -> String {
+    pub fn system(
+        scope: &ScopeContext,
+        overview: &str,
+        tool_guide: &str,
+        max_functions: usize,
+    ) -> String {
         let mut out = String::from(
             "You cluster the confirmed findings of a smart-contract audit by root cause, so the report states each defect once. Two findings share a cluster when fixing one defect in the code fixes both: the same function (or the same missing invariant across an inheritance chain) and the same mechanism. Different mechanisms in the same function are different clusters; the same mechanism reached through different entry points is one cluster.\n\
              Do not decide from the write-ups alone: whenever two findings might share a root cause, read the functions they cite with the tools and check whether one fix closes both. Then call `submit_clusters` once with every finding placed in exactly one cluster; pick as representative the member with the most precise write-up. A rejected submission returns the problems to fix.\n\n",
         );
+        out.push_str(&format!(
+            "A root cause lives in one function or a few related ones, so a cluster whose findings cite more than {max_functions} distinct functions is rejected. Findings that only share a theme (rounding, missing checks, interest) are different clusters when different code must be fixed.\n\n"
+        ));
         if !scope.readme_excerpt.is_empty() {
             out.push_str("## Project README (excerpt)\n");
             out.push_str(&scope.readme_excerpt);
